@@ -20,6 +20,12 @@ option_list <- list(
   make_option(c("--output"),       type="character", help="Output prefix"),
   make_option(c("--group_col"),    type="character", default="group", help="Group column name [default: group]"),
   make_option(c("--batch_col"),    type="character", default=NULL, help="Optional batch column name"),
+  make_option(c("--covariate_cols"), type="character", default=NULL,
+              help="Comma-separated sample-metadata columns to adjust for (categorical or numeric); each enters as covariate:exon"),
+  make_option(c("--sva"),          type="character", default=NULL,
+              help="Surrogate variables: 'auto' (number from sva::num.sv) or an integer; each enters as sv:exon"),
+  make_option(c("--sva_max_cor"),  type="double", default=0.8,
+              help="Drop surrogate variables with |correlation| to condition at or above this [default: 0.8]"),
   make_option(c("--contrast"),     type="character", default=NULL, help="GroupA,GroupB (logFC = GroupA/GroupB)"),
   make_option(c("--fdr_threshold"),type="double", default=0.05, help="FDR threshold [default: 0.05]"),
   make_option(c("--min_logFC"),    type="double", default=0, help="Minimum |log2FC| [default: 0]")
@@ -81,7 +87,7 @@ find_logfc_column <- function(results_df, group1, group2) {
 }
 
 cat("=== DEXSeq Interaction Analysis ===\n\n")
-cat("Model: ~ sample + exon + condition:exon [+ batch:exon]\n")
+cat("Model: ~ sample + exon [+ covariate:exon ...] [+ sv:exon ...] + condition:exon\n")
 cat("Test:  LRT on condition:exon interaction\n\n")
 
 # ---------------------------------------------------------------------------
@@ -159,17 +165,67 @@ dex_samples <- data.frame(
 )
 rownames(dex_samples) <- samples_sub$sample_id
 
-has_batch <- !is.null(args$batch_col) && args$batch_col %in% colnames(samples_sub)
-if (has_batch) {
-  dex_samples$batch <- factor(make.names(as.character(samples_sub[[args$batch_col]])))
-  full_model <- ~ sample + exon + batch:exon + condition:exon
-  reduced_model <- ~ sample + exon + batch:exon
-  cat("  Batch correction: ~ sample + exon + batch:exon + condition:exon\n")
-} else {
-  full_model <- ~ sample + exon + condition:exon
-  reduced_model <- ~ sample + exon
-  cat("  Design: ~ sample + exon + condition:exon\n")
+# Known covariates: --batch_col (kept for compatibility) and --covariate_cols. Character columns become
+# factors; numeric columns stay continuous. Each covariate c enters both models as c:exon.
+cov_cols <- character(0)
+if (!is.null(args[["batch_col"]])) cov_cols <- c(cov_cols, args[["batch_col"]])
+if (!is.null(args[["covariate_cols"]])) cov_cols <- c(cov_cols, trimws(strsplit(args[["covariate_cols"]], ",")[[1]]))
+cov_cols <- unique(cov_cols[nzchar(cov_cols)])
+missing_cov <- setdiff(cov_cols, colnames(samples_sub))
+if (length(missing_cov)) stop(sprintf("Covariate column(s) not in sample metadata: %s", paste(missing_cov, collapse=", ")))
+cov_terms <- character(0)
+for (cc in cov_cols) {
+  term <- make.names(paste0("cov_", cc))
+  v <- samples_sub[[cc]]
+  if (is.numeric(v)) {
+    dex_samples[[term]] <- as.numeric(scale(v, scale=FALSE))
+  } else {
+    dex_samples[[term]] <- factor(make.names(as.character(v)))
+    if (nlevels(dex_samples[[term]]) < 2) { cat(sprintf("  Covariate %s has one level; skipped\n", cc)); next }
+  }
+  cov_terms <- c(cov_terms, term)
 }
+
+# Surrogate variables (Leek & Storey 2007) estimated on the filtered introns' focal-vs-other log-odds,
+# log2((Y + 0.5) / (O + 0.5)), with condition (+ known covariates) as the model of interest and the known
+# covariates alone as the null model. SVs strongly correlated with condition are dropped (as in
+# IsoformSwitchAnalyzeR), and the number kept leaves at least one residual degree of freedom per intron.
+sv_terms <- character(0)
+if (!is.null(args[["sva"]])) {   # [[ ]]: $ would partially match sva_max_cor
+  if (!requireNamespace("sva", quietly=TRUE)) stop("--sva needs the sva package: BiocManager::install('sva')")
+  lo <- log2((counts_int + 0.5) / (other_int + 0.5))
+  lo <- lo[apply(lo, 1, function(z) var(z) > 0), , drop=FALSE]
+  mod0_df <- dex_samples[, cov_terms, drop=FALSE]
+  mod0 <- if (length(cov_terms)) model.matrix(as.formula(paste("~", paste(cov_terms, collapse=" + "))), mod0_df) else
+    model.matrix(~ 1, data=dex_samples)
+  mod <- cbind(mod0, model.matrix(~ condition, data=dex_samples)[, -1, drop=FALSE])
+  max_sv <- max(0, ncol(lo) - ncol(mod) - 1)
+  n_sv <- if (tolower(args[["sva"]]) == "auto") sva::num.sv(lo, mod, method="be") else as.integer(args[["sva"]])
+  n_sv <- min(n_sv, max_sv)
+  cat(sprintf("  SVA: %d intron log-odds rows, %d surrogate variable(s) requested (max %d)\n", nrow(lo), n_sv, max_sv))
+  if (n_sv > 0) {
+    sv <- sva::sva(lo, mod, mod0, n.sv=n_sv)$sv
+    sv <- as.matrix(sv)
+    cond_num <- as.numeric(dex_samples$condition == group1)
+    r <- apply(sv, 2, function(z) cor(z, cond_num))
+    keep <- abs(r) < args[["sva_max_cor"]]
+    cat(sprintf("  SVA: correlation with condition: %s; kept %d\n", paste(sprintf("%.2f", r), collapse=", "), sum(keep)))
+    sv_out <- data.frame(sample_id=rownames(dex_samples), sv, check.names=FALSE)
+    colnames(sv_out)[-1] <- paste0("sv", seq_len(ncol(sv)))
+    write.table(sv_out, paste0(args$output, ".surrogate_variables.tsv"), sep="\t", quote=FALSE, row.names=FALSE)
+    for (k in which(keep)) {
+      term <- paste0("sv", k)
+      dex_samples[[term]] <- as.numeric(scale(sv[, k]))
+      sv_terms <- c(sv_terms, term)
+    }
+  }
+}
+
+adj_terms <- c(cov_terms, sv_terms)
+adj <- if (length(adj_terms)) paste0(" + ", paste0(adj_terms, ":exon", collapse=" + ")) else ""
+full_model <- as.formula(paste0("~ sample + exon", adj, " + condition:exon"))
+reduced_model <- as.formula(paste0("~ sample + exon", adj))
+cat(sprintf("  Design: %s\n  Reduced: %s\n", deparse(full_model), deparse(reduced_model)))
 
 cat("Creating DEXSeqDataSet...\n")
 dxd <- DEXSeqDataSet(

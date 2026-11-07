@@ -667,6 +667,37 @@ python3 DSF.py \
     --batch_col batch
 ```
 
+## Known covariates and surrogate variables (DEXSeq engine)
+
+With `--stat_mode interaction --intx_engine DEXSeq`, DSF can adjust the test for sample-level covariates. Each
+covariate `c` is added to both models as `c:exon`, so it absorbs covariate-driven changes in an intron's
+focal/other ratio:
+
+```
+full:    ~ sample + exon + c1:exon + ... + sv1:exon + ... + condition:exon
+reduced: ~ sample + exon + c1:exon + ... + sv1:exon + ...
+```
+
+- `--covariate_cols batch,rin`: columns of the sample sheet. Text columns are factors; numeric columns are
+  continuous (centred). `--batch_col` still works and is treated as one more covariate.
+- `--sva auto` (or an integer): surrogate variables (Leek & Storey 2007) are estimated with the `sva` R package
+  on the filtered introns' focal-vs-other log-odds, `log2((Y + 0.5) / (O + 0.5))`, with condition plus any known
+  covariates as the model of interest and the known covariates alone as the null model. `auto` uses
+  `sva::num.sv(method = "be")`. The number is capped so that at least one residual degree of freedom remains,
+  and surrogate variables whose correlation with condition is at least `--sva_max_cor` (default 0.8) are dropped.
+  The estimated variables are written to `<workdir>/edgeR_results.surrogate_variables.tsv`. Needs the `sva`
+  Bioconductor package.
+
+Example, with a processing-date column in the sample sheet:
+
+```bash
+python3 DSF.py --matrix intron_counts.matrix \
+    --offset_matrix intron_counts.max_splice_plus_retained_depth.matrix \
+    --samples samples.tsv --output_dir out --contrast kd,ctrl \
+    --stat_mode interaction --intx_engine DEXSeq \
+    --covariate_cols batch --sva auto
+```
+
 ## Testing
 
 ### Quick Integration Test

@@ -1140,6 +1140,10 @@ def run_DEXSeq_interaction(edgeR_inputs, samples_file, output_dir, edgeR_params,
     ]
     if edgeR_params.get("batch_col"):
         cmd.extend(["--batch_col", edgeR_params["batch_col"]])
+    if edgeR_params.get("covariate_cols"):
+        cmd.extend(["--covariate_cols", edgeR_params["covariate_cols"]])
+    if edgeR_params.get("sva"):
+        cmd.extend(["--sva", str(edgeR_params["sva"]), "--sva_max_cor", str(edgeR_params["sva_max_cor"])])
     if edgeR_params.get("fdr_threshold") is not None:
         cmd.extend(["--fdr_threshold", str(edgeR_params["fdr_threshold"])])
     if edgeR_params.get("min_logFC") is not None:
@@ -1446,6 +1450,34 @@ def main():
         default=None,
         help="Optional column name for batch effects",
     )
+
+    parser.add_argument(
+        "--covariate_cols",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated sample-metadata columns to adjust for (categorical or numeric). "
+            "Each enters the DEXSeq models as covariate:exon. DEXSeq interaction engine only."
+        ),
+    )
+
+    parser.add_argument(
+        "--sva",
+        type=str,
+        default=None,
+        help=(
+            "Estimate surrogate variables from the filtered introns' focal-vs-other log-odds and adjust for "
+            "them: 'auto' (number chosen by sva::num.sv) or an integer. Each enters as sv:exon. "
+            "DEXSeq interaction engine only; needs the sva R package."
+        ),
+    )
+
+    parser.add_argument(
+        "--sva_max_cor",
+        type=float,
+        default=0.8,
+        help="Drop surrogate variables whose |correlation| with condition is at or above this",
+    )
     
     parser.add_argument(
         "--contrast",
@@ -1560,6 +1592,8 @@ def main():
         parser.error("Matrix mode requires --offset_matrix")
     if OFFSET_MODE_SPECS[args.offset_mode].get("requires_gtf") and not args.gtf:
         parser.error(f"--offset_mode {args.offset_mode} requires --gtf for gene assignment")
+    if (args.covariate_cols or args.sva) and not (args.stat_mode == "interaction" and args.intx_engine == "DEXSeq"):
+        parser.error("--covariate_cols and --sva require --stat_mode interaction --intx_engine DEXSeq")
     if args.stat_mode != "interaction" and intx_engine_was_provided:
         parser.error("--intx_engine applies only with --stat_mode interaction")
     if not 0 < args.min_other_fraction <= 1:
@@ -1650,6 +1684,9 @@ def main():
     edgeR_params = {
         "group_col": args.group_col,
         "batch_col": args.batch_col,
+        "covariate_cols": args.covariate_cols,
+        "sva": args.sva,
+        "sva_max_cor": args.sva_max_cor,
         "contrast": args.contrast,
         "fdr_threshold": args.fdr_threshold,
         "min_logFC": args.min_logFC,
