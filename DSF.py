@@ -1412,15 +1412,15 @@ def main():
     parser.add_argument(
         "--min_offset_depth",
         type=int,
-        default=20,
-        help="Minimum splice-plus-retained PSI denominator depth required in a sample",
+        default=5,
+        help="Minimum splice-plus-retained PSI denominator depth required in a sample [default: 5]",
     )
 
     parser.add_argument(
         "--min_offset_samples",
         type=int,
-        default=3,
-        help="Minimum samples meeting --min_offset_depth",
+        default=2,
+        help="Minimum samples meeting --min_offset_depth [default: 2]",
     )
 
     parser.add_argument(
@@ -1504,8 +1504,11 @@ def main():
     parser.add_argument(
         "--min_delta_psi",
         type=float,
-        default=0.05,
-        help="Minimum absolute delta PSI required before statistical testing. Set to 0 to disable this prefilter.",
+        default=0.0,
+        help=(
+            "Minimum absolute delta PSI required before statistical testing [default: 0, no prefilter]. "
+            "A pre-test delta PSI filter raises the false-call rate on null comparisons; prefer filtering results."
+        ),
     )
     
     # Pipeline control
@@ -1537,14 +1540,14 @@ def main():
     parser.add_argument(
         "--stat_mode",
         choices=["offset", "interaction"],
-        default="offset",
+        default="interaction",
         help=(
             "Statistical model. "
-            "offset (default): edgeR NB GLM with log-depth offset "
-            "(logFC approximates log2 PSI ratio). "
-            "interaction: focal/other interaction model testing the "
+            "interaction (default): focal/other interaction model testing the "
             "focal/other ratio change between groups "
             "(logFC is a log2 odds ratio, not a PSI log-ratio). "
+            "offset: edgeR NB GLM with log-depth offset "
+            "(logFC approximates log2 PSI ratio). "
             "Use --intx_engine to choose edgeR or DEXSeq for interaction mode."
         ),
     )
@@ -1552,12 +1555,11 @@ def main():
     parser.add_argument(
         "--intx_engine",
         type=normalize_intx_engine,
-        default="edgeR",
+        default="DEXSeq",
         help=(
             "Interaction-mode engine. Applies only with --stat_mode interaction. "
-            "edgeR preserves the current stacked NB LRT implementation; DEXSeq "
-            "uses the DEXSeq package on the same focal/other count inputs. "
-            "Defaults to edgeR for interaction mode."
+            "DEXSeq (default) uses the DEXSeq package with focal and other counts; "
+            "edgeR uses a stacked focal/other NB LRT on the same inputs."
         ),
     )
 

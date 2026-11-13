@@ -105,10 +105,10 @@ and GTF.
 ### Statistical Modes
 
 ```bash
---stat_mode offset        # default: edgeR NB GLM with log-depth fixed offset
---stat_mode interaction   # focal/other interaction model (LRT)
---intx_engine edgeR       # default interaction engine
---intx_engine DEXSeq      # optional DEXSeq interaction engine
+--stat_mode interaction   # default: focal/other interaction model (LRT)
+--stat_mode offset        # edgeR NB GLM with log-depth fixed offset
+--intx_engine DEXSeq      # default interaction engine
+--intx_engine edgeR       # edgeR stacked interaction engine
 ```
 
 In `offset` mode with the SPR model denominator, `logFC` approximates
@@ -135,13 +135,15 @@ Only canonical introns are tested in this offset-mode refactor.
 
 ### Denominator Depth Filters
 
-- `--min_offset_depth 20`: minimum splice-plus-retained PSI denominator in a sample
-- `--min_offset_samples 3`: minimum samples meeting `--min_offset_depth`
+- `--min_offset_depth 5`: minimum splice-plus-retained PSI denominator in a sample
+- `--min_offset_samples 2`: minimum samples meeting `--min_offset_depth`
 
 ### Delta PSI Filter
 
-- `--min_delta_psi 0.05`: minimum absolute group mean PSI difference required before testing
-- `--min_delta_psi 0`: disable this prefilter
+- `--min_delta_psi 0` (default): no prefilter
+- `--min_delta_psi 0.05`: minimum absolute group mean PSI difference required before testing.
+  Selecting introns on the tested data inflates small p-values on null comparisons, so
+  filtering on `delta_PSI` after testing is preferred.
 
 PSI is computed as:
 
@@ -154,9 +156,9 @@ Only one contrast is supported per pipeline invocation.
 
 ## Statistical Mode Parameters
 
-- `--stat_mode offset` (default): edgeR NB QL GLM; SPR-model `logFC` ≈ `log2(reported_PSI_A/reported_PSI_B)`
+- `--stat_mode interaction --intx_engine DEXSeq` (default): DEXSeq focal/other LRT; `logFC` is a log2 odds-ratio-like effect
 - `--stat_mode interaction --intx_engine edgeR`: edgeR stacked focal/other LRT; `logFC` is a log2 odds ratio
-- `--stat_mode interaction --intx_engine DEXSeq`: DEXSeq focal/other LRT; `logFC` is a log2 odds-ratio-like effect
+- `--stat_mode offset`: edgeR NB QL GLM; SPR-model `logFC` ≈ `log2(reported_PSI_A/reported_PSI_B)`
 
 ## edgeR Parameters
 
@@ -251,24 +253,16 @@ Useful result columns:
 
 ## Suggested Settings
 
-Balanced:
+Recommended (the defaults; chosen by a filter sweep on simulated short- and
+long-read data, null splits and TDP-43 knockdown data):
 
 ```bash
+--stat_mode interaction --intx_engine DEXSeq \
 --min_intron_count 10 \
 --min_intron_samples 2 \
---min_offset_depth 20 \
---min_offset_samples 3 \
---min_delta_psi 0.05
-```
-
-More lenient:
-
-```bash
---min_intron_count 5 \
---min_intron_samples 2 \
---min_offset_depth 10 \
+--min_offset_depth 5 \
 --min_offset_samples 2 \
---min_delta_psi 0.02
+--min_delta_psi 0
 ```
 
 More conservative:

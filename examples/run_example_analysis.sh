@@ -20,8 +20,8 @@ python3 DSF.py \
     --offset_mode splice_plus_retained \
     --min_intron_count 10 \
     --min_intron_samples 2 \
-    --min_offset_depth 20 \
-    --min_offset_samples 3 \
+    --min_offset_depth 5 \
+    --min_offset_samples 2 \
     --group_col group \
     --contrast "perturb,control" \
     --fdr_threshold 0.05 \

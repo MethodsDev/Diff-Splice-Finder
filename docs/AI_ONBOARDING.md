@@ -74,7 +74,7 @@ no gene assignment fall back to `splice_plus_retained` automatically.
 
 ## Statistical Modes (`--stat_mode`)
 
-### offset (default)
+### offset
 
 ```bash
 --stat_mode offset
@@ -90,16 +90,16 @@ With the SPR model denominator, `logFC` approximates
 `log2(reported_PSI_A / reported_PSI_B)`. With SVR it instead measures change
 relative to the gene-wide denominator.
 
-### interaction
+### interaction (default)
 
 ```bash
 --stat_mode interaction
 ```
 
 Focal/other interaction model. For each intron, DSF compares focal (`Y_i,s`) to
-other (`max(0, D_i,s - Y_i,s)`). `--intx_engine edgeR` is the default and uses
-the current edgeR stacked NB LRT. `--intx_engine DEXSeq` uses the DEXSeq package
-with `alternativeCountData`. `logFC` is a log2 focal/other odds-ratio-like
+other (`max(0, D_i,s - Y_i,s)`). `--intx_engine DEXSeq` is the default and uses
+the DEXSeq package with `alternativeCountData`. `--intx_engine edgeR` uses an
+edgeR stacked NB LRT. `logFC` is a log2 focal/other odds-ratio-like
 effect—not a PSI log-ratio. `delta_PSI` is unaffected by `--stat_mode`.
 
 ## Strandedness

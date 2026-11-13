@@ -2,8 +2,10 @@
 
 **Intron-focused differential splicing analysis for bulk RNA-seq**
 
-A robust pipeline for detecting differential intron usage in bulk RNA-seq data
-using edgeR with selected depth denominators.
+A robust pipeline for detecting differential intron usage in bulk RNA-seq data.
+Each intron is tested against a local splice-plus-retained depth denominator with
+a DEXSeq focal-versus-other interaction model (the default); edgeR engines are
+also available.
 
 ## Overview
 
@@ -13,7 +15,7 @@ counts. This approach:
 
 - ✅ Works consistently across short and long-read technologies
 - ✅ Separates splicing changes from expression changes
-- ✅ Uses edgeR's robust statistical framework with selected depth denominators
+- ✅ Uses DEXSeq (default) or edgeR count models with selected depth denominators
 - ✅ Tests each intron once without donor/acceptor clustering
 - ✅ Requires minimal annotation (splice junctions define features)
 
@@ -38,16 +40,16 @@ splice-plus-retained denominator. An optional gene-scoped model mode
 (`splice_vs_rest`) extends the statistical denominator with gene-total junction
 evidence; see [Offset Modes](#offset-modes) below.
 
-The selected denominator is used by both supported statistical engines. In
-`--stat_mode offset`, it is supplied as a fixed log-offset:
+The selected denominator is used by both supported statistical modes. In
+`--stat_mode interaction` (the default), it is split into focal and other counts
+for a DEXSeq usage model. In `--stat_mode offset`, it is instead supplied as a
+fixed log-offset:
 
 ```
 log(μ_i,s) = X_s × β_i + log(D_i,s)
 ```
 
 where `D_i,s` is the selected depth denominator for intron `i` in sample `s`.
-In `--stat_mode interaction`, it is instead split into focal and other counts
-for a DEXSeq-style usage model.
 
 ### How the Statistical Testing Works
 
@@ -67,11 +69,11 @@ For each intron/sample pair, the model input is:
 
 DSF supports two statistical modes over these same quantities:
 
+- `--stat_mode interaction` (default) models focal counts against the "other"
+  counts (`max(0, D - Y)`) in a DEXSeq-style design.
 - `--stat_mode offset` uses `log(D)` as a fixed edgeR GLM offset.
   It requires `D >= 1` in every biological replicate and, by default, `D - Y > 0`
   in at least 25% of replicates. It never substitutes a pseudocount.
-- `--stat_mode interaction` models focal counts against the "other" counts
-  (`max(0, D - Y)`) in a DEXSeq-style design.
 
 Both modes ask whether focal intron usage changes between groups after
 accounting for the selected denominator. They differ in the model parameter and
@@ -131,8 +133,8 @@ sample:
 - focal: `Y`
 - other: `max(0, D - Y)`
 
-The interaction mode can run with either `--intx_engine edgeR` (default) or
-`--intx_engine DEXSeq`. Both engines test a group-by-feature-type interaction;
+The interaction mode can run with either `--intx_engine DEXSeq` (default) or
+`--intx_engine edgeR`. Both engines test a group-by-feature-type interaction;
 the difference is the statistical implementation.
 
 With `--intx_engine edgeR`, DSF builds a doubled count matrix and fits:
@@ -151,8 +153,13 @@ it does not run DEXSeq or estimate normalization from the pseudo-library totals.
 
 With `--intx_engine DEXSeq`, DSF passes focal counts and "other" counts to the
 DEXSeq package as `countData` and `alternativeCountData`, then runs the DEXSeq
-size-factor, dispersion, LRT, and exon-fold-change workflow. This requires the
-optional DEXSeq R package.
+size-factor, dispersion and LRT workflow. DEXSeq's own fold-change estimation is
+not used; `logFC` is the empirical log2 odds ratio below. If DESeq2 cannot fit a
+dispersion trend (all gene-wise estimates near the minimum, as with very few
+introns), the gene-wise dispersion estimates are used and a warning is printed.
+In the simulation benchmark, the DEXSeq engine gave about 8 points more recall
+than the edgeR interaction engine at a slightly higher observed FDP, which is
+why it is the default.
 
 In this mode, `logFC` is a log2 focal/other odds-ratio change:
 
@@ -195,12 +202,12 @@ can be derived from the other alone. See
 For each intron, DSF:
 1. **Estimates dispersion** (biological variability between replicates)
 2. **Fits the selected model**
-   - `offset`: edgeR quasi-likelihood NB GLM with a fixed log-denominator offset
+   - `interaction --intx_engine DEXSeq` (default): DEXSeq focal/other model using `alternativeCountData`
    - `interaction --intx_engine edgeR`: stacked focal/other NB model with a group-by-exon-type interaction
-   - `interaction --intx_engine DEXSeq`: DEXSeq focal/other model using `alternativeCountData`
+   - `offset`: edgeR quasi-likelihood NB GLM with a fixed log-denominator offset
 3. **Tests the null hypothesis**: no difference in intron usage between groups
-   - `offset`: quasi-likelihood F-test on the group coefficient
    - `interaction`: likelihood-ratio test on the interaction term
+   - `offset`: quasi-likelihood F-test on the group coefficient
 4. **Computes p-values** from the selected test
 5. **Adjusts for multiple testing over the prefiltered test set** → FDR (False Discovery Rate)
 
@@ -209,7 +216,7 @@ For each intron, DSF:
 You need **both**:
 - **FDR < 0.05** (statistically reliable, accounting for testing thousands of introns)
 - **|logFC| ≥ threshold** (biologically meaningful effect size)
-- The intron must have passed the pre-test `--min_delta_psi` filter if enabled
+- The intron must have passed the pre-test `--min_delta_psi` filter if enabled (off by default)
 
 An intron with FDR=0.001 but logFC=0.1 might be statistically significant but biologically uninteresting (only 7% change in proportion).
 
@@ -232,16 +239,16 @@ relative to its selected model denominator change between conditions?"
 pip install pandas numpy scipy statsmodels pysam
 ```
 
-**R 4.0+** with Bioconductor:
+**R 4.0+** with Bioconductor (DEXSeq is needed for the default engine):
 ```R
 install.packages("BiocManager")
-BiocManager::install("edgeR")
+BiocManager::install(c("DEXSeq", "edgeR"))
 install.packages("optparse")
 ```
 
-To use the optional DEXSeq interaction engine, also install:
+For `--sva`, also install:
 ```R
-BiocManager::install("DEXSeq")
+BiocManager::install("sva")
 ```
 
 For the gene-level DEXSeq-like plotting utility, also install:
@@ -423,21 +430,21 @@ or supplied through a validated `--intron_annotations` artifact.
 Two statistical modes are available via `--stat_mode`:
 
 ```bash
---stat_mode offset        # default: edgeR NB GLM with log-depth fixed offset
---stat_mode interaction   # focal/other interaction model
+--stat_mode interaction   # default: focal/other interaction model
+--stat_mode offset        # edgeR NB GLM with log-depth fixed offset
 ```
 
-**`offset` mode** (default): The log-transformed denominator is supplied as a
+**`offset` mode**: The log-transformed denominator is supplied as a
 fixed edgeR offset. With the SPR model denominator, `logFC` approximates
 `log2(reported_PSI_A / reported_PSI_B)`; with SVR it describes change relative
 to the gene-wide model denominator instead.
 
-**`interaction` mode**: Tests focal counts against "other" counts
+**`interaction` mode** (default): Tests focal counts against "other" counts
 (`max(0, denominator - focal)`) by LRT. Choose the engine with `--intx_engine`:
 
 ```bash
---intx_engine edgeR    # default: current edgeR stacked NB interaction model
---intx_engine DEXSeq   # optional: DEXSeq package with alternativeCountData
+--intx_engine DEXSeq   # default: DEXSeq package with alternativeCountData
+--intx_engine edgeR    # edgeR stacked NB interaction model
 ```
 
 Both interaction engines report `logFC` as a log2 focal/other odds-ratio-like
@@ -501,16 +508,16 @@ The main script orchestrates these steps:
    - Keep canonical splice sites only (GT-AG, GC-AG, AT-AC)
    - Filter introns with insufficient read support
    - Filter introns with insufficient splice-plus-retained denominator support
-   - Compute splice-plus-retained PSI and filter by minimum `|delta_PSI|` for the requested contrast
+   - Compute splice-plus-retained PSI; optionally filter by minimum `|delta_PSI|` (off by default)
 
 4. **Prepare model inputs**
    - Creates count, offset, and annotation files
    - Log-transform selected denominators for GLM
 
 5. **Run statistical analysis** (controlled by `--stat_mode`)
-   - `offset` (default): edgeR NB QL GLM with log-depth fixed offset
+   - `interaction --intx_engine DEXSeq` (default): DEXSeq focal/other LRT using `alternativeCountData`
    - `interaction --intx_engine edgeR`: doubled focal/other count matrix, edgeR LRT
-   - `interaction --intx_engine DEXSeq`: DEXSeq focal/other LRT using `alternativeCountData`
+   - `offset`: edgeR NB QL GLM with log-depth fixed offset
    - Tests intron usage proportions, not expression
    - Each intron tested once
 
@@ -597,25 +604,24 @@ python3 util/compute_psi.py \
 - Each canonical intron is tested **once** with the selected denominator
 - In **offset mode**, `logFC` represents relative change after accounting for the selected model denominator; it approximates `log2(reported_PSI_A/reported_PSI_B)` only in `splice_plus_retained` mode
 - In **interaction mode**, `logFC` is a log2 odds ratio; use `delta_PSI` as the PSI-scale effect size regardless of stat mode
-- `--min_delta_psi` is applied before statistical testing, so FDR is not recomputed after results are generated
+- `--min_delta_psi` (off by default) is applied before statistical testing, so FDR is not recomputed after results are generated. A pre-test `|delta_PSI|` filter selects introns on the same data that are then tested, which inflates small p-values on null comparisons; filter on `delta_PSI` after testing instead
 
 ## Parameter Tuning
 
-### Default Parameters (balanced)
+### Default Parameters (recommended)
 ```bash
+--stat_mode interaction --intx_engine DEXSeq \
 --min_intron_count 10 \
 --min_intron_samples 2 \
---min_offset_depth 20 \
---min_offset_samples 3
+--min_offset_depth 5 \
+--min_offset_samples 2 \
+--min_delta_psi 0
 ```
 
-### For Long-Read Data (more lenient)
-```bash
---min_intron_count 5 \
---min_intron_samples 2 \
---min_offset_depth 10 \
---min_offset_samples 2
-```
+These defaults were chosen by a filter sweep over simulated paired-end, mate-1 and
+PacBio data, simulated null splits and TDP-43 knockdown data (short and long
+reads). They apply to both short and long reads; no separate long-read setting is
+needed.
 
 ### For Conservative Analysis (fewer false positives)
 ```bash

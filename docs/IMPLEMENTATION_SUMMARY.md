@@ -60,7 +60,7 @@ and GTF internally.
 
 ## Statistical Modes (`--stat_mode`)
 
-### offset (default)
+### offset
 
 ```bash
 --stat_mode offset
@@ -83,7 +83,7 @@ In `splice_plus_retained` mode, `logFC` approximates
 describes change relative to `D^svr`; reported PSI remains SPR-based. Dispersion
 is estimated with `glmQLFit`; testing uses `glmQLFTest`.
 
-### interaction
+### interaction (default)
 
 ```bash
 --stat_mode interaction
@@ -99,8 +99,8 @@ other:  max(0, D_i,s - Y_i,s)
 Choose the interaction engine with `--intx_engine`:
 
 ```bash
---intx_engine edgeR    # default: doubled count matrix, edgeR glmFit + glmLRT
---intx_engine DEXSeq   # optional: DEXSeq package with alternativeCountData
+--intx_engine DEXSeq   # default: DEXSeq package with alternativeCountData
+--intx_engine edgeR    # doubled count matrix, edgeR glmFit + glmLRT
 ```
 
 Both engines test a group-by-feature-type interaction by LRT. `logFC` is a log2

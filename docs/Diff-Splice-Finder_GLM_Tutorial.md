@@ -156,8 +156,9 @@ left or right boundary.
 
 - DSF tests each intron once.
 - Counts remain counts; PSI is not modeled directly.
-- The selected denominator enters edgeR as a fixed log offset.
-- Default denominator: max left/right exon-adjacent depth.
+- In offset mode, the selected denominator enters edgeR as a fixed log offset
+  (the default test is the DEXSeq interaction model; see the README).
+- Default denominator: splice-plus-retained (below).
 - Splice-plus-retained denominator: max left/right splice depth plus retained
   intron-side depth.
 - `logFC` is an offset-adjusted model coefficient.

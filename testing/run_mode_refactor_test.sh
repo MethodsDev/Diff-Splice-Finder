@@ -42,6 +42,7 @@ run_mode() {
     --output_dir "$out" \
     --contrast A,B \
     --offset_mode "$mode" \
+    --stat_mode offset \
     "$@" \
     --min_intron_count 1 \
     --min_intron_samples 1 \

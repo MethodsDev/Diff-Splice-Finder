@@ -241,7 +241,26 @@ cat("Estimating size factors...\n")
 dxd <- estimateSizeFactors(dxd)
 
 cat("Estimating dispersions...\n")
-dxd <- estimateDispersions(dxd, formula=full_model, quiet=FALSE)
+dxd <- tryCatch(
+  estimateDispersions(dxd, formula=full_model, quiet=FALSE),
+  error = function(e) {
+    # DESeq2 refuses to fit a dispersion trend when every gene-wise estimate
+    # lies near the minimum, which happens with very few introns. Follow
+    # DESeq2's own advice and use the gene-wise estimates. Any other error
+    # is re-raised unchanged.
+    if (!grepl("within 2 orders of magnitude", conditionMessage(e))) stop(e)
+    cat("WARNING: dispersion trend could not be fitted (all gene-wise estimates are near the minimum,\n",
+        "  as happens with very few introns); using gene-wise dispersion estimates.\n", sep="")
+    mm <- DEXSeq:::rmDepCols(model.matrix(full_model, as.data.frame(colData(dxd))))
+    dxd <- estimateDispersionsGeneEst(dxd, modelMatrix=mm, quiet=TRUE)
+    mcols(dxd)$baseMean <- rowMeans(featureCounts(dxd, normalized=TRUE))
+    mcols(dxd)$baseVar <- mcols(dxd)$exonBaseVar
+    mcols(dxd)$allZero <- unname(rowSums(featureCounts(dxd)) == 0 |
+                                 rowSums(counts(dxd)[, colData(dxd)$exon == "others"]) == 0)
+    dispersions(dxd) <- mcols(dxd)$dispGeneEst
+    dxd
+  }
+)
 
 cat("Running LRT for condition:exon interaction...\n")
 dxd <- testForDEU(dxd, fullModel=full_model, reducedModel=reduced_model)
