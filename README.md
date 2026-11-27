@@ -735,23 +735,37 @@ barcodes are used. `--genome_fa` is required for splice motifs.
 * `--sc_retention` (off by default; needs `bam_file` or `read_table` input) adds UMI-aware retained molecules, `D = max(S_L + R_L, S_R + R_R)`. `R` counts the distinct molecules whose aligned block runs from the exon across the splice site into DSF's retained window (10 nt starting 20 nt inside the intron), excluding molecules spliced at that site. It is the molecule-level counterpart of DSF's maximum per-base depth in that window, and it is unstranded.
 * `--require_annotated_end` (with `--gtf`) tests only introns with at least one end at an annotated splice site. Competitors can still be any observed canonical intron.
 
-### Engines
+### Engines, filters and multiple testing
 
-All interaction engines work in this mode. `--intx_engine betabinom` fits a
-penalised beta-binomial GLM per intron: `Y ~ BetaBinomial(D, mu, rho)` with
-`logit(mu) = b0 + b1 * group`, one overdispersion shared by the samples, a
-weak ridge prior `N(0, 10^2)` on the log-odds and a likelihood-ratio test. It is
-two-sided by default; `--bb_alternative greater` tests group1 > group2.
-`--bb_min_samples` (default 3) is the minimum number of covered samples per
-group. Introns with no alternative count anywhere (PSI 1 in every sample) are
-reported as untestable. With sparse UMI counts (a few molecules per donor) the
-beta-binomial engine stayed calibrated under donor-label permutation, while
-DEXSeq's dispersion trend was dominated by sparse introns and its p-values were
-conservative. We therefore recommend `betabinom` for sparse single-cell data.
+The single-cell defaults differ from the bulk defaults, which stay unchanged. Each of them applies only when the option is not given on the command line:
 
-The default count filters were chosen for bulk data. For UMI data, label-free
-settings such as `--min_intron_count 3 --min_intron_samples 1 --min_offset_depth 1
---min_offset_samples 3` keep sparse events that the bulk defaults would drop.
+| option | `--single_cell` default | bulk default |
+|---|---|---|
+| `--intx_engine` | `betabinom` | `DEXSeq` |
+| `--min_intron_count` | 3 | 10 |
+| `--min_intron_samples` | 1 | 2 |
+| `--min_offset_depth` | 1 | 5 |
+| `--min_offset_samples` | 3 | 2 |
+
+All of these filters are label-free. The bulk defaults would drop sparse UMI events, for example a cryptic junction seen as 8 molecules in three donors.
+
+`betabinom` fits a penalised beta-binomial GLM per intron.
+
+* The model is `Y ~ BetaBinomial(D, mu, rho)` with `logit(mu) = b0 + b1 * group`, and one overdispersion shared by the samples.
+* A weak ridge prior `N(0, 10^2)` on the log-odds keeps the fit finite when one group has no junction molecules, and the effect is tested by a likelihood-ratio test.
+* It is two-sided by default; `--bb_alternative greater` tests group1 > group2.
+* `--bb_min_samples` (default 3) sets the minimum number of covered samples per group.
+* Introns with no alternative count anywhere (PSI 1 in every sample) are reported as untestable.
+* It also works in bulk interaction mode.
+
+DEXSeq remains available (`--intx_engine DEXSeq`), but on sparse UMI pseudobulks its p-values are conservative. In that regime its dispersion trend is dominated by introns seen in a few donors. The parametric trend fit fails, so a local fit is substituted, and about 10% of p-values sit at 1. Under donor-label permutation, far fewer than 5% of p-values fell below 0.05, and introns with zero molecules in one group lose most of their power.
+
+Two options restrict and stratify the tests.
+
+* `--test_novel_only` (with `--gtf`) tests only introns absent from the annotation. Annotated introns still count in site depth.
+* `--fdr_strata strata.tsv` (columns `chrom`, `start`, `end`, `stratum`) replaces FDR by Benjamini–Hochberg within a priori strata, applied within each cell group. An example stratum is a published catalog of cryptic junctions; introns not listed form the stratum `other`. The unstratified value is kept as `FDR_unstratified`.
+
+This option works in every mode.
 
 ### Example
 
@@ -761,8 +775,8 @@ python3 DSF.py --single_cell \
     --barcode_tag CB --umi_tag XM \
     --genome_fa genome.fa --gtf genes.gtf \
     --output_dir sc_out --contrast FTLD,Healthy \
-    --intx_engine betabinom \
-    --min_intron_count 3 --min_intron_samples 1 --min_offset_depth 1 --min_offset_samples 3 \
+    --bb_alternative greater --test_novel_only --require_annotated_end \
+    --fdr_strata catalog_strata.tsv \
     --min_cells_per_pseudobulk 50 --min_competitor_count 3 --cpu 8
 ```
 

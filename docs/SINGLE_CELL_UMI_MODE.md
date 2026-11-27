@@ -35,7 +35,9 @@ README section "Single-cell / single-nucleus mode".
    - `DSF.py` then runs the bulk matrix back end (`run_matrix_pipeline`) once per cell group. That back end applies DSF's filters, then the interaction engine, then the PSI summaries.
 7. **Engines.**
    - DEXSeq, edgeR (stacked interaction) and `betabinom` (`util/run_betabinom_interaction.py`).
-   - The beta-binomial engine is the donor-level test of the FTLD-TDP snRNA long-read study, ported with the same numerics. It has a two-sided default, an optional one-sided alternative and optional covariates.
+   - `betabinom` is the default with `--single_cell`.
+   - The beta-binomial engine is the donor-level test of the FTLD-TDP snRNA long-read study, ported with the same numerics. It has a two-sided default, `--bb_alternative greater` / `less`, and optional covariates.
+   - `--fdr_strata` replaces FDR by Benjamini–Hochberg within a priori strata.
 
 ## Choices that differ from bulk mode
 
@@ -66,12 +68,28 @@ analysis, we added to each site the number of molecules whose aligned block runs
 from the exon across the site into DSF's retained-depth window, 20 to 29 nt
 inside the intron, excluding molecules spliced at that site. This is the
 molecule-level counterpart of the per-base depth DSF uses for bulk data.
-Finally, we tested each junction within each cell type with a beta-binomial
-model in which the junction count of donor *s* follows BetaBinomial(*D_s*,
-*μ_s*, *ρ*), with logit(*μ_s*) = *β_0* + *β_1*·disease_s and one overdispersion
-parameter shared by the donors of that junction; a weak normal prior (s.d. 10)
-on the log-odds coefficients kept the fit finite when a group had no junction
-molecules, and the effect was assessed with a likelihood-ratio test of
-*β_1* = 0. We report junctions with at least three covered donors in each group,
-and we assessed calibration by testing every junction under balanced
-permutations of the donor labels.
+Finally, we tested within each cell type every novel junction (absent from
+GENCODE v47) with a canonical motif and at least one annotated end, using a
+beta-binomial model in which the junction count of donor *s* follows
+BetaBinomial(*D_s*, *μ_s*, *ρ*), with logit(*μ_s*) = *β_0* + *β_1*·FTLD_s and one
+overdispersion parameter shared by the donors of that junction. A weak normal
+prior (s.d. 10) on the log-odds coefficients kept the fit finite when no healthy
+donor showed the junction, and greater use in FTLD was assessed by a one-sided
+signed-root likelihood-ratio test of *β_1* = 0 in junctions with at least three
+UMIs overall and with at least three covered donors in each group; both
+thresholds are blind to the disease labels. We controlled the false discovery
+rate with Benjamini–Hochberg separately in two strata fixed in advance, the
+junctions of published TDP-43 cryptic-splicing catalogs and all others, and we
+confirmed calibration by repeating every test under balanced permutations of the
+donor labels.
+
+## Known limitations
+
+- **DEXSeq on sparse UMI pseudobulks.**
+  - The dispersion trend is dominated by introns seen in only a few donors. The parametric fit fails, so DEXSeq falls back to a local fit, and about 10% of p-values sit at 1.
+  - Under donor-label permutation, 1.5% of p-values fall below 0.05 with the bulk filters, and fewer still with the UMI filters.
+  - Events with zero molecules in one group lose most of their power.
+  - DEXSeq is kept as an option for concordance checks only; `betabinom` is the single-cell default.
+- **Retention input.** Retention needs read-level input (`bam_file` or `read_table`), and a `junction_table` cannot provide it. With per-read tables that cover only selected regions, `R` is complete only for introns whose ends lie well inside those regions.
+- **Untestable introns.** Some introns have no alternative count anywhere, so their PSI is 1 in every sample. Both engines report them as untestable.
+- **Label-dependent test set.** The number of covered donors per group depends on the labels. The set of testable introns can therefore vary slightly between permutations.
