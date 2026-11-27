@@ -221,7 +221,7 @@ def main():
     cmd = [PY, os.path.join(ROOT, "DSF.py"), "--single_cell", "--samples", os.path.join(OUT, "samples_table.tsv"),
            "--cell_groups", cg, "--genome_fa", genome, "--gtf", gtf, "--output_dir", run, "--contrast", "A,B",
            "--barcode_tag", "CB", "--umi_tag", "UB", "--min_cells_per_pseudobulk", "2",
-           "--intx_engine", "betabinom", "--bb_min_samples", "2",
+           "--bb_min_samples", "2",
            "--min_intron_count", "1", "--min_intron_samples", "1", "--min_offset_depth", "1", "--min_offset_samples", "1",
            "--fdr_threshold", "1", "--force_rerun", "--sc_retention"]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
@@ -230,6 +230,21 @@ def main():
           "DSF --single_cell writes combined per-group results")
     x = R[(R.cell_group == "Neu") & (R.intron_id == I2)].iloc[0]
     check(x.logFC > 0 and x.PValue < 0.05, f"Neu I2 (higher in A by design): logFC {x.logFC:.2f}, p {x.PValue:.2g}")
+    check(set(R.intx_engine) == {"betabinom"}, "--single_cell defaults to the betabinom engine")
+    # FTLD-style policy: one-sided, novel introns only, BH stratified a priori
+    strata = os.path.join(OUT, "strata.tsv")
+    pd.DataFrame({"chrom": ["chrSC"], "start": [1001], "end": [2500], "stratum": ["catalog"]}).to_csv(strata, sep="\t", index=False)
+    run2 = os.path.join(OUT, "dsf_run_policy")
+    cmd2 = [c for c in cmd if c != "--sc_retention"]
+    cmd2[cmd2.index(run)] = run2
+    cmd2 += ["--test_novel_only", "--bb_alternative", "greater", "--fdr_strata", strata]
+    subprocess.run(cmd2, check=True, stdout=subprocess.DEVNULL)
+    R2 = pd.read_csv(os.path.join(run2, "sc_results.all.tsv"), sep="\t")
+    check(I1 not in set(R2.intron_id) and I3 not in set(R2.intron_id) and I2 in set(R2.intron_id),
+          "--test_novel_only removes annotated introns from the tests")
+    y = R2[(R2.cell_group == "Neu") & (R2.intron_id == I2)].iloc[0]
+    check(y.fdr_stratum == "catalog" and abs(y.FDR - y.PValue) < 1e-12 and y.PValue < x.PValue,
+          "--fdr_strata: I2 alone in its stratum (FDR = p); one-sided p below the two-sided p")
     print("[sc-umi] all checks passed")
 
 

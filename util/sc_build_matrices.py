@@ -74,6 +74,7 @@ def main(argv=None):
     p.add_argument("--groups", default=None, help="comma-separated cell groups to build (default all)")
     p.add_argument("--retention", action="store_true")
     p.add_argument("--require_annotated_end", action="store_true")
+    p.add_argument("--novel_only", action="store_true", help="write only introns absent from --gtf")
     p.add_argument("--cpu", type=int, default=1)
     p.add_argument("--keep_block_cache", action="store_true")
     a = p.parse_args(argv)
@@ -117,7 +118,9 @@ def main(argv=None):
 
     R = None
     if a.retention:
-        ends = canon[["chrom", "start", "end"]].drop_duplicates()
+        # R is needed only at the ends of introns that can be written (>= --min_total_count molecules in total)
+        tot = pool_totals[pool_totals >= a.min_total_count].reset_index()
+        ends = tot[["chrom", "start", "end"]].drop_duplicates()
         ends = ends[(ends.end - ends.start + 1) > 2 * scm.RETAINED_INNER_OFFSET]
         left = {c: np.unique(g.start.values.astype(np.int64)) for c, g in ends.groupby("chrom")}
         right = {c: np.unique(g.end.values.astype(np.int64)) for c, g in ends.groupby("chrom")}
@@ -143,7 +146,8 @@ def main(argv=None):
         Rg = R[(R.cell_group == grp) & R.sample_id.isin(inc)] if R is not None else None
         counts, denom, flags, comp, side, ids = scm.build_group_matrices(
             Jg, Rg, grp, inc, a.min_competitor_count, pool_totals, ann=ann,
-            require_annotated_end=a.require_annotated_end, retention=a.retention, min_total_count=a.min_total_count)
+            require_annotated_end=a.require_annotated_end, retention=a.retention, min_total_count=a.min_total_count,
+            novel_only=a.novel_only)
         gdir = os.path.join(a.output_dir, "groups", safe_token(grp))
         os.makedirs(gdir, exist_ok=True)
         counts.to_csv(os.path.join(gdir, "intron_counts.matrix"), sep="\t")

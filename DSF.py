@@ -70,6 +70,47 @@ OFFSET_MODE_SPECS = {
 }
 
 
+# Defaults that --single_cell applies unless the option is given on the command line
+SC_DEFAULTS = {
+    "intx_engine": "betabinom",
+    "min_intron_count": 3,
+    "min_intron_samples": 1,
+    "min_offset_depth": 1,
+    "min_offset_samples": 3,
+}
+
+
+def apply_fdr_strata(intron_results_file, strata_file, fdr_threshold, min_logFC):
+    """Replace FDR by BH within a priori strata (chrom, start, end, stratum); keep FDR_unstratified."""
+    from statsmodels.stats.multitest import multipletests
+    res = pd.read_csv(intron_results_file, sep="\t")
+    st = pd.read_csv(strata_file, sep="\t", dtype={"chrom": str})
+    need = {"chrom", "start", "end", "stratum"}
+    if need - set(st.columns):
+        raise ValueError(f"--fdr_strata needs columns {sorted(need)}")
+    lookup = dict(zip(zip(st.chrom.astype(str), st.start.astype(int), st.end.astype(int)), st.stratum.astype(str)))
+    coords = res["intron_id"].astype(str).str.split("^").str[0]
+    chrom = coords.str.rsplit(":", n=1).str[0]
+    se = coords.str.rsplit(":", n=1).str[1].str.split("-")
+    keys = zip(chrom, se.str[0].astype(int), se.str[1].astype(int))
+    res["fdr_stratum"] = [lookup.get(k, "other") for k in keys]
+    if "FDR_unstratified" not in res.columns:
+        res["FDR_unstratified"] = res["FDR"]
+    fdr = np.full(len(res), np.nan)
+    for name, idx in res.groupby("fdr_stratum").indices.items():
+        p = res["PValue"].values[idx].astype(float)
+        m = ~np.isnan(p)
+        if m.any():
+            q = np.full(len(idx), np.nan)
+            q[m] = multipletests(p[m], method="fdr_bh")[1]
+            fdr[idx] = q
+        logger.info(f"FDR stratum {name}: {int(m.sum())} tested, {int(np.nansum(fdr[idx] < fdr_threshold))} with FDR < {fdr_threshold}")
+    res["FDR"] = fdr
+    res["significant"] = (res["FDR"] < fdr_threshold).fillna(False) & (res["logFC"].abs() >= min_logFC)
+    res.to_csv(intron_results_file, sep="\t", index=False, na_rep="NA")
+    return intron_results_file
+
+
 def file_exists_and_valid(filepath):
     """
     Check if a file exists and is non-empty.
@@ -1485,6 +1526,10 @@ def run_matrix_pipeline(args, matrix_file, samples_file, offset_matrix_file, out
             cpu=args.cpu
         )
 
+    if getattr(args, "fdr_strata", None):
+        logger.info(f"Applying stratified BH from {args.fdr_strata}")
+        apply_fdr_strata(intron_results, args.fdr_strata, args.fdr_threshold, args.min_logFC)
+
     # Step 3: Add precomputed PSI values to results.
     logger.info(f"\n{'='*60}")
     logger.info("Adding PSI to results")
@@ -1536,8 +1581,14 @@ def run_single_cell(args, parser):
         parser.error("--single_cell requires --cell_groups")
     if not args.genome_fa:
         parser.error("--single_cell requires --genome_fa (splice motifs)")
-    if args.require_annotated_end and not args.gtf:
-        parser.error("--require_annotated_end requires --gtf")
+    if (args.require_annotated_end or args.test_novel_only) and not args.gtf:
+        parser.error("--require_annotated_end and --test_novel_only require --gtf")
+    logger.info(
+        f"Single-cell settings: engine {args.intx_engine}"
+        + (f" ({args.bb_alternative})" if args.intx_engine == "betabinom" else "")
+        + f"; filters total >= {args.min_intron_count}, nonzero samples >= {args.min_intron_samples}, "
+        f"D >= {args.min_offset_depth} in >= {args.min_offset_samples} samples"
+    )
     if args.offset_mode != "splice_plus_retained" or args.stat_mode != "interaction":
         parser.error("--single_cell supports --offset_mode splice_plus_retained with --stat_mode interaction")
     if args.keep_noncanonical:
@@ -1571,6 +1622,8 @@ def run_single_cell(args, parser):
         cmd += ["--retention"]
     if args.require_annotated_end:
         cmd += ["--require_annotated_end"]
+    if args.test_novel_only:
+        cmd += ["--novel_only"]
     groups_file = os.path.join(sc_dir, "groups.tsv")
     params_file = os.path.join(sc_dir, "build_cmd.json")
     same_cmd = False
@@ -1897,6 +1950,17 @@ def main():
     )
 
     parser.add_argument(
+        "--fdr_strata",
+        type=str,
+        default=None,
+        help=(
+            "Optional TSV (chrom, start, end, stratum; start/end = first/last intron base) defining a priori strata. "
+            "FDR is then Benjamini-Hochberg within each stratum (introns not listed form the stratum 'other'); "
+            "the unstratified FDR is kept as FDR_unstratified. Off by default"
+        ),
+    )
+
+    parser.add_argument(
         "--bb_alternative",
         choices=["two-sided", "greater", "less"],
         default="two-sided",
@@ -1955,6 +2019,8 @@ def main():
                     ))
     sc.add_argument("--require_annotated_end", action="store_true",
                     help="Single-cell mode: test only introns with at least one end at a --gtf splice site")
+    sc.add_argument("--test_novel_only", action="store_true",
+                    help="Single-cell mode: test only introns absent from --gtf (annotated introns still count in site depth)")
 
     parser.add_argument(
         "--strict_overhang",
@@ -1963,11 +2029,16 @@ def main():
         help=argparse.SUPPRESS,
     )
     
-    intx_engine_was_provided = any(
-        arg == "--intx_engine" or arg.startswith("--intx_engine=")
-        for arg in sys.argv[1:]
-    )
+    def option_given(name):
+        return any(arg == name or arg.startswith(name + "=") for arg in sys.argv[1:])
+
+    intx_engine_was_provided = option_given("--intx_engine")
     args = parser.parse_args()
+    if args.single_cell:
+        # single-cell defaults: beta-binomial engine and label-free UMI filters (bulk defaults unchanged)
+        for opt, value in SC_DEFAULTS.items():
+            if not option_given("--" + opt):
+                setattr(args, opt, value)
     
     # Validate mutually exclusive options
     try:
@@ -1979,6 +2050,7 @@ def main():
         return run_single_cell(args, parser)
     sc_only = [opt for opt, val in (("--cell_groups", args.cell_groups), ("--sc_retention", args.sc_retention),
                                     ("--require_annotated_end", args.require_annotated_end),
+                                    ("--test_novel_only", args.test_novel_only),
                                     ("--sc_groups", args.sc_groups)) if val]
     if sc_only:
         parser.error(f"{', '.join(sc_only)} require --single_cell")
