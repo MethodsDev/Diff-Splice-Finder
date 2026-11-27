@@ -1560,6 +1560,7 @@ def run_single_cell(args, parser):
         "--min_intron_length", str(args.sc_min_intron_length),
         "--min_cells", str(args.min_cells_per_pseudobulk),
         "--min_competitor_count", str(args.min_competitor_count),
+        "--min_total_count", str(max(1, args.min_intron_count)),
         "--cpu", str(max(1, args.cpu)),
     ]
     if args.gtf:

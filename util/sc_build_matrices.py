@@ -68,6 +68,9 @@ def main(argv=None):
     p.add_argument("--min_intron_length", type=int, default=30)
     p.add_argument("--min_cells", type=int, default=50)
     p.add_argument("--min_competitor_count", type=int, default=1)
+    p.add_argument("--min_total_count", type=int, default=1,
+                   help="write only introns with at least this many molecules over the group's samples "
+                        "(site depths still use every intron)")
     p.add_argument("--groups", default=None, help="comma-separated cell groups to build (default all)")
     p.add_argument("--retention", action="store_true")
     p.add_argument("--require_annotated_end", action="store_true")
@@ -140,7 +143,7 @@ def main(argv=None):
         Rg = R[(R.cell_group == grp) & R.sample_id.isin(inc)] if R is not None else None
         counts, denom, flags, comp, side, ids = scm.build_group_matrices(
             Jg, Rg, grp, inc, a.min_competitor_count, pool_totals, ann=ann,
-            require_annotated_end=a.require_annotated_end, retention=a.retention)
+            require_annotated_end=a.require_annotated_end, retention=a.retention, min_total_count=a.min_total_count)
         gdir = os.path.join(a.output_dir, "groups", safe_token(grp))
         os.makedirs(gdir, exist_ok=True)
         counts.to_csv(os.path.join(gdir, "intron_counts.matrix"), sep="\t")

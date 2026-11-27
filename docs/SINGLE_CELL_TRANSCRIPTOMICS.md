@@ -18,7 +18,10 @@ types or states within the observed specimen. Section
 "Single-Donor, Within-Specimen Analysis" describes a proposed micro-pseudobulk
 mode for that purpose. It must not be interpreted as population-level inference.
 
-Neither extension has been implemented or validated in DSF.
+The donor pseudobulk route is now implemented as `--single_cell`, with
+molecule (UMI) counting, cell-group pseudobulks and a beta-binomial engine; see
+[SINGLE_CELL_UMI_MODE.md](SINGLE_CELL_UMI_MODE.md). The single-donor
+micro-pseudobulk mode below remains a proposal.
 
 ## What Can Be Reused
 

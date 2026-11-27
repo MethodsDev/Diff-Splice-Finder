@@ -431,7 +431,7 @@ def resolve_strands(J, read_stranded):
 
 
 def build_group_matrices(J, R, group, samples, min_competitor_count, pool_totals, ann=None,
-                         require_annotated_end=False, retention=False):
+                         require_annotated_end=False, retention=False, min_total_count=1):
     """Count / denominator matrices and site components for one cell group.
 
     J: resolved junction rows for this group (sample_id, chrom, start, end, splice_pair, motif_strand, n_mol).
@@ -484,11 +484,13 @@ def build_group_matrices(J, R, group, samples, min_competitor_count, pool_totals
     counts = pd.DataFrame(vals, index=ids, columns=samples)
     denom = pd.DataFrame(D, index=ids, columns=samples)
     comp = {"S_L": S_L, "S_R": S_R, "R_L": R_L, "R_R": R_R, "D": D}
-    keep = np.ones(len(ids), bool)
+    # introns below the downstream total-count filter are written to no matrix (they still count toward
+    # other introns' site depth above); the filter is label-free
+    keep = vals.sum(1) >= min_total_count
     if require_annotated_end:
         if ann is None:
             raise ValueError("--require_annotated_end needs --gtf")
-        keep = flags.annotated_end.values
+        keep &= flags.annotated_end.values
     return counts[keep], denom[keep], flags[keep].reset_index(drop=True), {k: v[keep] for k, v in comp.items()}, side[keep], np.array(ids)[keep]
 
 
