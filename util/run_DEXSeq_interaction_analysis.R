@@ -28,7 +28,8 @@ option_list <- list(
               help="Drop surrogate variables with |correlation| to condition at or above this [default: 0.8]"),
   make_option(c("--contrast"),     type="character", default=NULL, help="GroupA,GroupB (logFC = GroupA/GroupB)"),
   make_option(c("--fdr_threshold"),type="double", default=0.05, help="FDR threshold [default: 0.05]"),
-  make_option(c("--min_logFC"),    type="double", default=0, help="Minimum |log2FC| [default: 0]")
+  make_option(c("--min_logFC"),    type="double", default=0, help="Minimum |log2FC| [default: 0]"),
+  make_option(c("--cpu"),          type="integer", default=1, help="Worker processes for dispersion and LRT fits [default: 1]")
 )
 
 parser <- OptionParser(option_list=option_list)
@@ -47,6 +48,7 @@ if (!requireNamespace("DEXSeq", quietly=TRUE)) {
   )
 }
 suppressPackageStartupMessages(library(DEXSeq))
+bpparam_arg <- if (!is.null(args$cpu) && args$cpu > 1) BiocParallel::MulticoreParam(workers=args$cpu) else BiocParallel::SerialParam()
 
 as_integer_counts <- function(x, label) {
   x <- as.matrix(x)
@@ -242,7 +244,7 @@ dxd <- estimateSizeFactors(dxd)
 
 cat("Estimating dispersions...\n")
 dxd <- tryCatch(
-  estimateDispersions(dxd, formula=full_model, quiet=FALSE),
+  estimateDispersions(dxd, formula=full_model, quiet=FALSE, BPPARAM=bpparam_arg),
   error = function(e) {
     # DESeq2 refuses to fit a dispersion trend when every gene-wise estimate
     # lies near the minimum, which happens with very few introns. Follow
@@ -263,7 +265,7 @@ dxd <- tryCatch(
 )
 
 cat("Running LRT for condition:exon interaction...\n")
-dxd <- testForDEU(dxd, fullModel=full_model, reducedModel=reduced_model)
+dxd <- testForDEU(dxd, fullModel=full_model, reducedModel=reduced_model, BPPARAM=bpparam_arg)
 
 cat("Skipping DEXSeq exon fold-change decoration; using direct log2 odds-ratio effect estimate.\n")
 fold_change_ok <- FALSE
