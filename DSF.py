@@ -1659,7 +1659,8 @@ def run_single_cell(args, parser):
                 input_mode_label="single-cell pseudobulk",
                 count_unit_label="molecule",
             )
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
+            # one cell group failing (e.g. DEXSeq size factors when every intron has a zero) must not lose the others
             logger.warning(f"cell group {g['cell_group']}: {exc}; skipped")
             continue
         all_file = os.path.join(out, "edgeR_results.all.tsv")
