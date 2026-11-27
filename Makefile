@@ -1,4 +1,4 @@
-.PHONY: test test-quick test-full test-viz test-modes test-intx test-wdl clean-test help check-deps check-dexseq
+.PHONY: test test-quick test-full test-viz test-modes test-intx test-sc test-bulk-regression test-wdl clean-test help check-deps check-dexseq
 
 # Default target
 help:
@@ -7,6 +7,8 @@ help:
 	@echo "  make test         - Run quick integration test (~1-2 min)"
 	@echo "  make test-modes   - Run offset-mode refactor fixture test"
 	@echo "  make test-intx    - Run interaction-engine fixture tests"
+	@echo "  make test-sc      - Run the synthetic single-cell UMI test"
+	@echo "  make test-bulk-regression - Bulk tests compared with the pre-single-cell snapshot"
 	@echo "  make test-wdl     - Run WDL count_introns execution test (needs docker + miniwdl)"
 	@echo "  make test-viz     - Run DEXSeq-like PDF visualization test"
 	@echo "  make test-quick   - Same as 'make test'"
@@ -56,6 +58,14 @@ test-intx: check-deps
 	@$(MAKE) -C testing test_intx
 	@echo ""
 	@echo "✓ Interaction-engine fixture tests passed!"
+
+test-sc: check-deps
+	@echo "Running synthetic single-cell UMI test..."
+	@$(MAKE) -C testing test_sc
+
+test-bulk-regression: check-deps
+	@echo "Running bulk tests and comparing with the master snapshot..."
+	@$(MAKE) -C testing test_bulk_regression
 
 # WDL workflow execution test (requires docker + miniwdl; not part of `make test`)
 test-wdl:

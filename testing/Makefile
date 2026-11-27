@@ -1,4 +1,4 @@
-.PHONY: help test test_annotations test_modes test_intx test_viz test_wdl clean
+.PHONY: help test test_annotations test_modes test_intx test_viz test_wdl test_sc test_bulk_regression clean
 
 help:
 	@echo "Testing targets:"
@@ -8,6 +8,8 @@ help:
 	@echo "  make test_modes - Run the offset-mode refactor fixture test"
 	@echo "  make test_intx - Run interaction-engine fixture tests"
 	@echo "  make test_viz  - Run the DEXSeq-like PDF visualization test"
+	@echo "  make test_sc   - Run the synthetic single-cell UMI test"
+	@echo "  make test_bulk_regression - Bulk tests, then compare with the master snapshot (expected_bulk/)"
 	@echo "  make test_wdl  - Run the WDL count_introns execution test (needs docker + miniwdl)"
 	@echo "  make clean     - Remove test outputs via cleanMe.sh"
 
@@ -25,6 +27,12 @@ test_modes:
 
 test_intx:
 	@./run_intx_engine_test.sh
+
+test_sc:
+	@python3 run_sc_umi_test.py
+
+test_bulk_regression: test test_modes test_intx
+	@python3 run_bulk_regression_test.py
 
 test_wdl:
 	@python3 run_wdl_count_introns_test.py
