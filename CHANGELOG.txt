@@ -4,6 +4,24 @@ Diff-Splice-Finder release history
 Versions follow the Docker image tags (Docker/VERSION.txt); DSF.py --version reports the same number.
 Git tags are v<version>.
 
+0.0.7 (2026-11-30)
+------------------
+Docker image runs the full pipeline. No changes to DSF's analysis code or defaults.
+
+Docker
+- The image now includes R and Bioconductor (R 4.5.3, Bioconductor 3.22: DEXSeq, DESeq2, edgeR,
+  limma, sva, rtracklayer, optparse and the plotting packages), so DSF.py runs the statistical
+  tests (DEXSeq and edgeR engines, --sva) and util/plot_intron_dexseq_like.R, not only intron
+  counting. Package versions match the environment used for the DSF paper.
+- Base image is micromamba (Debian slim), pinned by digest; R, Bioconductor, python 3.12 and
+  samtools come from conda-forge/bioconda, Python dependencies are pinned in the Dockerfile.
+- Cache-friendly layer order: system packages, then R/Bioconductor, then Python dependencies,
+  then the DSF clone last, so a new DSF release only rebuilds the clone layer.
+- Docker/build_docker.sh no longer uses --no-cache (set DSF_NO_CACHE=1 for a full rebuild). It
+  resolves the release tag to a commit and passes it as DSF_COMMIT, so the clone layer is keyed
+  on the commit and the clone is checked against it.
+- WDL/count_introns.wdl uses image 0.0.7.
+
 0.0.6 (2026-11-30)
 ------------------
 First tagged release with a version in the code. The defaults are the configuration used in the DSF paper.

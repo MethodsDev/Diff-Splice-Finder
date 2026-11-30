@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 # Release version. Keep in sync with Docker/VERSION.txt (checked by Docker/build_docker.sh)
 # and record each release in CHANGELOG.txt.
-VERSION = "0.0.6"
+VERSION = "0.0.7"
 
 
 def get_git_commit():
