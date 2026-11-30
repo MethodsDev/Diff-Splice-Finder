@@ -31,6 +31,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Release version. Keep in sync with Docker/VERSION.txt (checked by Docker/build_docker.sh)
+# and record each release in CHANGELOG.txt.
+VERSION = "0.0.6"
+
+
+def get_git_commit():
+    """Return the short git commit of this checkout, or None outside a git checkout."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
 MATRIX_METADATA_COLS = {
     "intron_info",
     "donor_cluster",
@@ -1295,6 +1313,11 @@ def main():
         description="Run full differential splicing analysis pipeline",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"Diff-Splice-Finder {VERSION}",
+    )
     
     # Input files
     parser.add_argument(
@@ -1607,6 +1630,21 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
     workdir = os.path.join(args.output_dir, "workdir")
     os.makedirs(workdir, exist_ok=True)
+
+    # Record which code produced this output directory.
+    git_commit = get_git_commit()
+    logger.info(f"Diff-Splice-Finder {VERSION}" + (f" (commit {git_commit})" if git_commit else ""))
+    run_info_file = os.path.join(args.output_dir, "dsf_run_info.json")
+    with open(run_info_file, "wt") as run_info_fh:
+        json.dump(
+            {
+                "dsf_version": VERSION,
+                "git_commit": git_commit,
+                "command_line": " ".join(shlex.quote(a) for a in sys.argv),
+                "arguments": vars(args),
+            },
+            run_info_fh, indent=2, sort_keys=True, default=str,
+        )
 
     matrix_file = args.matrix
     samples_file = args.samples

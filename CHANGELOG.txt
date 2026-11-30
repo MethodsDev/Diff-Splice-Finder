@@ -1,0 +1,47 @@
+Diff-Splice-Finder release history
+==================================
+
+Versions follow the Docker image tags (Docker/VERSION.txt); DSF.py --version reports the same number.
+Git tags are v<version>.
+
+0.0.6 (2026-11-30)
+------------------
+First tagged release with a version in the code. The defaults are the configuration used in the DSF paper.
+
+Defaults
+- Statistical test: --stat_mode interaction --intx_engine DEXSeq (focal-versus-other interaction
+  test, one intron per DEXSeq group).
+- Denominator: --offset_mode splice_plus_retained, D = max(S_L + R_L, S_R + R_R).
+- Filters: --min_intron_count 10 (summed over samples), --min_intron_samples 2 (non-zero),
+  --min_offset_depth 5 in --min_offset_samples 2, --min_delta_psi 0 (no pre-test delta-PSI filter).
+- The offset mode (--stat_mode offset), the edgeR interaction engine and the splice_vs_rest
+  denominator remain available by flag.
+
+Added
+- DSF.py --version; each run logs the version and git commit and writes dsf_run_info.json
+  (version, commit, command line, arguments) to the output directory.
+- DEXSeq engine: --covariate_cols (categorical or numeric covariate:exon terms) and --sva
+  (surrogate variables estimated from focal/other log-odds).
+- Selectable interaction engine (edgeR or DEXSeq); splice_vs_rest denominator.
+- Strand-aware site-depth counting (--site_depth_strand_mode).
+- Cached matrix-aligned intron annotations.
+- WDL execution test for count_introns; samtools in the Docker image.
+- LICENSE (BSD 3-Clause) and this changelog.
+
+Changed
+- DEXSeq interaction effect estimates stabilised; pseudo-sample size factors paired.
+- PSI filtering decoupled from the splice_vs_rest model denominator.
+- Offset pseudocounts removed.
+- DEXSeq engine: when DESeq2 cannot fit a dispersion trend, fall back to gene-wise estimates with a
+  warning.
+- Docker/build_docker.sh builds from the release tag (v<version>), labels the image with its
+  version and checks that the image's DSF.py --version matches.
+- Driver script renamed to DSF.py.
+
+Removed
+- exon_adjacent_depth, gene_median_splice_plus_retained and splice_plus_retained_betabinom
+  denominator modes.
+
+Earlier images
+- 0.0.2-0.0.5 (June-July 2026): intron-counting Docker images for the WDL, without a version in
+  the code. Git tag intron-clustered-offset_June2026 marks the June 2026 state.

@@ -783,4 +783,6 @@ For issues, questions, or feature requests:
 
 ## License
 
-MIT License - See LICENSE file for details
+BSD 3-Clause License - see [LICENSE](LICENSE). Release history: [CHANGELOG.txt](CHANGELOG.txt).
+`DSF.py --version` prints the installed version; each run also writes `dsf_run_info.json` (version, git
+commit, command line and arguments) to its output directory.
