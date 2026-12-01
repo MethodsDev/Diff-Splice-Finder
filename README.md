@@ -508,6 +508,10 @@ The main script orchestrates these steps:
    - Keep canonical splice sites only (GT-AG, GC-AG, AT-AC)
    - Filter introns with insufficient read support
    - Filter introns with insufficient splice-plus-retained denominator support
+   - Filter introns whose alternative is never reproducibly observed (alternative-observed filter: denominator
+     minus the intron's own count, i.e. competing splices plus retained reads, at least `--min_other_depth` reads in
+     at least `--min_other_samples` samples). The filter ignores the condition labels, so it reduces the
+     multiple-testing burden without biasing the test
    - Compute splice-plus-retained PSI; optionally filter by minimum `|delta_PSI|` (off by default)
 
 4. **Prepare model inputs**
@@ -561,7 +565,7 @@ python3 util/compute_psi.py \
 - `edgeR_results.significant_introns.tsv` - Significant introns among the prefiltered tested set, using model FDR and the configured `--min_logFC`.
 
 **Intermediate files:**
-- `workdir/introns_filtered.tsv` - Counts and annotations after count, denominator-depth, and delta-PSI prefilters
+- `workdir/introns_filtered.tsv` - Counts and annotations after count, denominator-depth, alternative-observed and delta-PSI prefilters
 - `workdir/site_depth_offsets.filtered.tsv` - Filtered raw model denominators (SVR in `splice_vs_rest` mode)
 - `workdir/edgeR_input.counts.tsv` - Filtered count matrix used by the statistical model
 - `workdir/edgeR_input.offsets.tsv` - Log-transformed selected denominators used by offset mode
@@ -615,13 +619,16 @@ python3 util/compute_psi.py \
 --min_intron_samples 2 \
 --min_offset_depth 5 \
 --min_offset_samples 2 \
+--min_other_depth 5 \
+--min_other_samples 2 \
 --min_delta_psi 0
 ```
 
 These defaults were chosen by a filter sweep over simulated paired-end, mate-1 and
 PacBio data, simulated null splits and TDP-43 knockdown data (short and long
 reads). They apply to both short and long reads; no separate long-read setting is
-needed.
+needed. The alternative-observed filter (0.0.8) removes introns that are effectively constitutive, which on TDP-43
+knockdown data was a quarter to half of the tests; set `--min_other_depth 0` to reproduce 0.0.7.
 
 ### For Conservative Analysis (fewer false positives)
 ```bash

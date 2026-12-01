@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 # Release version. Keep in sync with Docker/VERSION.txt (checked by Docker/build_docker.sh)
 # and record each release in CHANGELOG.txt.
-VERSION = "0.0.7"
+VERSION = "0.0.8"
 
 
 def get_git_commit():
@@ -628,6 +628,24 @@ def prepare_site_depth_edgeR_inputs(
         f">= {filter_params['min_offset_samples']} samples"
     )
     keep_mask &= offset_mask
+
+    # Alternative-observed filter: an intron whose alternative (model denominator minus its own count: competing
+    # splices plus retained reads) is never reproducibly observed cannot change usage detectably; testing it only
+    # adds to the multiple-testing burden. The filter ignores the condition labels, so it does not bias the test
+    # (independent filtering).
+    min_other_depth = filter_params.get("min_other_depth", 0)
+    if min_other_depth:
+        other_depth_samples = (offsets_df - counts_df).clip(lower=0).ge(min_other_depth).sum(axis=1)
+        other_depth_mask = other_depth_samples.ge(filter_params["min_other_samples"])
+        logger.info(
+            "Alternative-observed filter: "
+            f"{int(other_depth_mask.sum())}/{n_start} pass "
+            f"D - Y >= {min_other_depth} in >= {filter_params['min_other_samples']} samples"
+        )
+        keep_mask &= other_depth_mask
+    else:
+        logger.info("Alternative-observed filter disabled")
+
     if stat_mode_label == "offset":
         positive_offset_mask = offsets_df.gt(0).all(axis=1)
         logger.info(
@@ -1447,6 +1465,21 @@ def main():
     )
 
     parser.add_argument(
+        "--min_other_depth",
+        type=int,
+        default=5,
+        help="Alternative-observed filter: minimum reads of the alternative to an intron (its model denominator minus "
+             "its own count: competing splices and retained reads) required in a sample; 0 disables [default: 5]",
+    )
+
+    parser.add_argument(
+        "--min_other_samples",
+        type=int,
+        default=2,
+        help="Alternative-observed filter: minimum samples meeting --min_other_depth [default: 2]",
+    )
+
+    parser.add_argument(
         "--min_other_fraction",
         type=float,
         default=0.25,
@@ -1719,6 +1752,8 @@ def main():
         "min_delta_psi": args.min_delta_psi,
         "keep_noncanonical": args.keep_noncanonical,
         "min_other_fraction": args.min_other_fraction,
+        "min_other_depth": args.min_other_depth,
+        "min_other_samples": args.min_other_samples,
     }
     
     edgeR_params = {
