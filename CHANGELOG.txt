@@ -4,6 +4,35 @@ Diff-Splice-Finder release history
 Versions follow the Docker image tags (Docker/VERSION.txt); DSF.py --version reports the same number.
 Git tags are v<version>.
 
+0.0.9 (2026-12-01)
+------------------
+New default prefilter: presence-only alternative filter plus a testability filter (Tarone 1990,
+with BH as in Gilbert 2005). Replaces 0.0.8's per-sample magnitude threshold on the alternative.
+
+Defaults
+- --min_other_depth 1 --min_other_samples 2: the intron's alternative (D - Y: competing splices
+  plus retained reads) must be observed (>= 1 read) in at least 2 samples.
+- --testable_filter tarone --tarone_alpha 0.05: from the pooled junction (sum Y) and alternative
+  (sum O) reads, the most extreme possible sample labelling gives a minimum attainable p-value
+  (binomial likelihood-ratio bound, chi-square 1 df). K is the smallest k with
+  #{p_min <= alpha/k} <= k; only introns with p_min <= alpha/K are tested, and BH is applied to
+  them. The bound ignores overdispersion, so it never removes an intron the test could call.
+  Both filters ignore the condition labels.
+- Why: 0.0.8's --min_other_depth 5 selected introns whose alternative reads are concentrated in
+  few samples; on control-versus-control splits this raised false calls (mean 11.0 -> 22.9 per
+  split) and the share of null p < 0.05 (3.7% -> 5.5%), and it dropped some real events with low
+  depth in one condition.
+- On the TDP-43 knockdown data the new defaults remove 9-21% of the tests (0.0.8: 26-52%), test
+  every published cryptic junction 0.0.7 tested but one, and call as many or 1 more. On the null
+  splits: 14.1 false calls per split, null p < 0.05 4.7%. Simulation AUPRC, recall and observed
+  FDP are unchanged.
+- New option --min_other_total (summed alternative reads; default 0, off).
+- Reproduce 0.0.7: --min_other_depth 0 --testable_filter none.
+  Reproduce 0.0.8: --min_other_depth 5 --testable_filter none.
+
+Docker
+- WDL/count_introns.wdl uses image 0.0.9.
+
 0.0.8 (2026-12-01)
 ------------------
 New default prefilter: the alternative-observed filter.

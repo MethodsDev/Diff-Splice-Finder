@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 # Release version. Keep in sync with Docker/VERSION.txt (checked by Docker/build_docker.sh)
 # and record each release in CHANGELOG.txt.
-VERSION = "0.0.8"
+VERSION = "0.0.9"
 
 
 def get_git_commit():
@@ -634,13 +634,16 @@ def prepare_site_depth_edgeR_inputs(
     # adds to the multiple-testing burden. The filter ignores the condition labels, so it does not bias the test
     # (independent filtering).
     min_other_depth = filter_params.get("min_other_depth", 0)
-    if min_other_depth:
-        other_depth_samples = (offsets_df - counts_df).clip(lower=0).ge(min_other_depth).sum(axis=1)
-        other_depth_mask = other_depth_samples.ge(filter_params["min_other_samples"])
+    min_other_total = filter_params.get("min_other_total", 0)
+    if min_other_depth or min_other_total:
+        other_df = (offsets_df - counts_df).clip(lower=0)
+        other_depth_mask = other_df.ge(max(min_other_depth, 1)).sum(axis=1).ge(filter_params["min_other_samples"])
+        other_depth_mask &= other_df.sum(axis=1).ge(min_other_total)
         logger.info(
             "Alternative-observed filter: "
             f"{int(other_depth_mask.sum())}/{n_start} pass "
-            f"D - Y >= {min_other_depth} in >= {filter_params['min_other_samples']} samples"
+            f"D - Y >= {max(min_other_depth, 1)} in >= {filter_params['min_other_samples']} samples "
+            f"and sum(D - Y) >= {min_other_total}"
         )
         keep_mask &= other_depth_mask
     else:
@@ -682,6 +685,39 @@ def prepare_site_depth_edgeR_inputs(
         keep_mask &= delta_mask
     else:
         logger.info("Pre-test delta PSI filter disabled")
+
+    # Testability filter (Tarone 1990; Gilbert 2005): drop introns that could not reach significance under any
+    # assignment of samples to groups, given only their pooled junction (sum Y) and alternative (sum O) reads. The
+    # most extreme split puts all junction reads in one group and all alternative reads in the other; its binomial
+    # likelihood-ratio statistic is dev_max = 2 N H(sum Y / N), N = sum Y + sum O, H the binary entropy (nats), and
+    # p_min = P(chi2_1 >= dev_max). K is the smallest k with #{p_min <= alpha / k} <= k; only those K introns are
+    # tested (BH is then applied to them). The bound ignores overdispersion, so it is optimistic: it never removes an
+    # intron DEXSeq could call, but removes fewer than an exact bound would. Label-blind.
+    if filter_params.get("testable_filter", "none") == "tarone":
+        idx = keep_mask[keep_mask].index
+        sy = counts_df.loc[idx, sample_cols].sum(axis=1).astype(float)
+        so = (offsets_df.loc[idx, sample_cols] - counts_df.loc[idx, sample_cols]).clip(lower=0).sum(axis=1).astype(float)
+        n_tot = sy + so
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dev_max = 2.0 * (
+                np.where(sy > 0, sy * np.log(sy / n_tot), 0.0) + np.where(so > 0, so * np.log(so / n_tot), 0.0)
+            ) * -1.0
+        dev_max = np.nan_to_num(dev_max, nan=0.0)
+        from math import erfc, sqrt
+        p_min = np.array([erfc(sqrt(max(d, 0.0) / 2.0)) for d in dev_max])
+        alpha = filter_params.get("tarone_alpha", 0.05)
+        ps = np.sort(p_min)
+        ks = np.arange(1, len(ps) + 1)
+        k_counts = np.searchsorted(ps, alpha / ks, side="right")
+        K = int(ks[np.argmax(k_counts <= ks)]) if len(ps) else 0
+        testable = pd.Series(p_min <= alpha / max(K, 1), index=idx)
+        logger.info(
+            f"Testability filter (Tarone, alpha={alpha}): K={K}; {int(testable.sum())}/{len(idx)} prefiltered introns "
+            f"can reach p <= {alpha / max(K, 1):.3g} (binomial bound on pooled junction and alternative reads)"
+        )
+        keep_mask &= testable.reindex(keep_mask.index, fill_value=False)
+    else:
+        logger.info("Testability filter disabled")
 
     kept_introns = keep_mask[keep_mask].index
     if len(kept_introns) == 0:
@@ -1467,9 +1503,9 @@ def main():
     parser.add_argument(
         "--min_other_depth",
         type=int,
-        default=5,
+        default=1,
         help="Alternative-observed filter: minimum reads of the alternative to an intron (its model denominator minus "
-             "its own count: competing splices and retained reads) required in a sample; 0 disables [default: 5]",
+             "its own count: competing splices and retained reads) required in a sample; 0 disables [default: 1, i.e. observed at all]",
     )
 
     parser.add_argument(
@@ -1477,6 +1513,29 @@ def main():
         type=int,
         default=2,
         help="Alternative-observed filter: minimum samples meeting --min_other_depth [default: 2]",
+    )
+
+    parser.add_argument(
+        "--testable_filter",
+        choices=["tarone", "none"],
+        default="tarone",
+        help="Drop introns that cannot reach significance for any sample labelling given their pooled junction and "
+             "alternative reads (Tarone 1990; Gilbert 2005), before BH [default: tarone]",
+    )
+
+    parser.add_argument(
+        "--tarone_alpha",
+        type=float,
+        default=0.05,
+        help="Level used to find the testable set for --testable_filter tarone [default: 0.05]",
+    )
+
+    parser.add_argument(
+        "--min_other_total",
+        type=int,
+        default=0,
+        help="Alternative-observed filter: minimum alternative reads (D - Y) summed over all samples; 0 disables "
+             "[default: 0]",
     )
 
     parser.add_argument(
@@ -1754,6 +1813,9 @@ def main():
         "min_other_fraction": args.min_other_fraction,
         "min_other_depth": args.min_other_depth,
         "min_other_samples": args.min_other_samples,
+        "min_other_total": args.min_other_total,
+        "testable_filter": args.testable_filter,
+        "tarone_alpha": args.tarone_alpha,
     }
     
     edgeR_params = {

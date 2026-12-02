@@ -508,9 +508,17 @@ The main script orchestrates these steps:
    - Keep canonical splice sites only (GT-AG, GC-AG, AT-AC)
    - Filter introns with insufficient read support
    - Filter introns with insufficient splice-plus-retained denominator support
-   - Filter introns whose alternative is never reproducibly observed (alternative-observed filter: denominator
-     minus the intron's own count, i.e. competing splices plus retained reads, at least `--min_other_depth` reads in
-     at least `--min_other_samples` samples). The filter ignores the condition labels, so it reduces the
+   - Filter introns whose alternative is not observed in at least two samples (alternative-observed filter:
+     denominator minus the intron's own count, i.e. competing splices plus retained reads, at least
+     `--min_other_depth` (1) reads in at least `--min_other_samples` (2) samples), mirroring the requirement that
+     the junction itself is seen in at least two samples
+   - Testability filter (`--testable_filter tarone`): drop introns that could not reach significance under any
+     assignment of samples to groups, given only their pooled junction and alternative reads (Tarone 1990, Biometrics
+     46:1171; Gilbert 2005, JRSS-C 54:143). The most extreme split puts all junction reads in one group and all
+     alternative reads in the other; its binomial likelihood-ratio statistic gives a minimum attainable p-value
+     p_min. The testable set is the K introns with p_min <= alpha/K, K the smallest k with
+     #{p_min <= alpha/k} <= k (`--tarone_alpha`, 0.05); BH is applied to those K
+   - All pre-test filters use only label-blind summaries (totals and per-sample presence), so they reduce the
      multiple-testing burden without biasing the test
    - Compute splice-plus-retained PSI; optionally filter by minimum `|delta_PSI|` (off by default)
 
@@ -619,16 +627,21 @@ python3 util/compute_psi.py \
 --min_intron_samples 2 \
 --min_offset_depth 5 \
 --min_offset_samples 2 \
---min_other_depth 5 \
+--min_other_depth 1 \
 --min_other_samples 2 \
+--testable_filter tarone \
+--tarone_alpha 0.05 \
 --min_delta_psi 0
 ```
 
 These defaults were chosen by a filter sweep over simulated paired-end, mate-1 and
 PacBio data, simulated null splits and TDP-43 knockdown data (short and long
 reads). They apply to both short and long reads; no separate long-read setting is
-needed. The alternative-observed filter (0.0.8) removes introns that are effectively constitutive, which on TDP-43
-knockdown data was a quarter to half of the tests; set `--min_other_depth 0` to reproduce 0.0.7.
+needed. To reproduce 0.0.7, set `--min_other_depth 0 --testable_filter none`; to reproduce 0.0.8,
+`--min_other_depth 5 --testable_filter none`. A per-sample magnitude threshold on the alternative (0.0.8's
+`--min_other_depth 5`) selects introns whose alternative reads are concentrated in few samples, which raised the
+share of small p-values on null splits; the default requires presence only and leaves magnitude to the
+testability filter, which uses pooled totals.
 
 ### For Conservative Analysis (fewer false positives)
 ```bash

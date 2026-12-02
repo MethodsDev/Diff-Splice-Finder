@@ -138,6 +138,15 @@ Only canonical introns are tested in this offset-mode refactor.
 - `--min_offset_depth 5`: minimum splice-plus-retained PSI denominator in a sample
 - `--min_offset_samples 2`: minimum samples meeting `--min_offset_depth`
 
+### Alternative-Observed and Testability Filters
+
+- `--min_other_depth 1`, `--min_other_samples 2`: the intron's alternative (denominator minus its own count:
+  competing splices plus retained reads) must be observed in at least 2 samples
+- `--min_other_total 0`: optional minimum alternative reads summed over samples (off)
+- `--testable_filter tarone` (default; `none` disables), `--tarone_alpha 0.05`: drop introns that cannot reach
+  significance for any sample labelling given their pooled junction and alternative reads (Tarone 1990;
+  Gilbert 2005); BH is applied to the remaining introns
+
 ### Delta PSI Filter
 
 - `--min_delta_psi 0` (default): no prefilter
@@ -262,6 +271,9 @@ long-read data, null splits and TDP-43 knockdown data):
 --min_intron_samples 2 \
 --min_offset_depth 5 \
 --min_offset_samples 2 \
+--min_other_depth 1 \
+--min_other_samples 2 \
+--testable_filter tarone \
 --min_delta_psi 0
 ```
 
