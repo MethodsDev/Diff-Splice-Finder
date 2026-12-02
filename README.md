@@ -514,7 +514,7 @@ The main script orchestrates these steps:
      the junction itself is seen in at least two samples
    - Testability filter (`--testable_filter tarone`): drop introns that could not reach significance under any
      assignment of samples to groups, given only their pooled junction and alternative reads (Tarone 1990, Biometrics
-     46:1171; Gilbert 2005, JRSS-C 54:143). The most extreme split puts all junction reads in one group and all
+     46:515-522; Gilbert 2005, JRSS-C 54:143). The most extreme split puts all junction reads in one group and all
      alternative reads in the other; its binomial likelihood-ratio statistic gives a minimum attainable p-value
      p_min. The testable set is the K introns with p_min <= alpha/K, K the smallest k with
      #{p_min <= alpha/k} <= k (`--tarone_alpha`, 0.05); BH is applied to those K
