@@ -146,6 +146,10 @@ design: ~ sample_id + exon_type + group:exon_type
 The `sample_id` term blocks on each original sample, and the interaction term
 tests whether the focal/other ratio differs between groups.
 
+For a step-by-step walkthrough of the interaction model, its coefficients and a
+worked example, see
+[docs/DEXSeq_Interaction_Model_Walkthrough.md](docs/DEXSeq_Interaction_Model_Walkthrough.md).
+
 Both engines estimate DESeq2 median-ratio size factors from the undoubled focal
 count matrix. Each biological sample's factor is then shared by its focal and
 other observations. The edgeR implementation calculates these factors directly;
