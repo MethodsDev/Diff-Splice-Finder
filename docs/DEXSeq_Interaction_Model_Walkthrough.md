@@ -24,13 +24,13 @@ here is the intron's share.
 
 For each sample, DSF counts two things at the intron:
 
-- **Y**: reads that splice exactly this intron (the *focal* junction).
-- **O**: reads that do something else at the same place, either splicing to a different partner or continuing
-  into the intron (retention). With the default splice-plus-retained denominator D, `O = max(0, D - Y)`.
+- **J**: reads that splice exactly this intron (the *focal* junction).
+- **A**: reads that do something else at the same place, either splicing to a different partner or continuing
+  into the intron (retention). With the default splice-plus-retained denominator D, `A = max(0, D - J)`.
 
 Here is an example:
 
-| sample | group | Y | O | share Y/(Y+O) |
+| sample | group | J | A | share J/(J+A) |
 |---|---|---|---|---|
 | ctl1 | control | 90 | 10 | 0.90 |
 | ctl2 | control | 180 | 20 | 0.90 |
@@ -42,12 +42,12 @@ Here is an example:
 The share drops from 90% to 60%, so usage changed.
 
 The **raw counts** are a trap. ctl2 has twice the reads of ctl1 simply because it was sequenced deeper, or
-because the gene is more highly expressed there. Comparing Y alone would mix up depth and usage. The rest of the
+because the gene is more highly expressed there. Comparing J alone would mix up depth and usage. The rest of the
 model exists to compare the *share* and ignore depth.
 
 ## Step 3: from shares to odds to log-odds
 
-Instead of the share, the model uses the **odds**, Y/O:
+Instead of the share, the model uses the **odds**, J/A:
 
 - controls: 90/10 = **9**, so the junction is used 9 times for every alternative read;
 - knockdowns: 60/40 = **1.5**.
@@ -86,7 +86,7 @@ positive δ means it is used more. Everything else in the model is there so that
 ## Step 5: why the model has two lines and a γ
 
 DEXSeq doesn't model the odds directly. It models the two counts separately, because counts are what the data
-are. Each intron is treated as a two-bin "gene": bin Y and bin O. The model formulas in the code are
+are. Each intron is treated as a two-bin "gene": bin J and bin A. The model formulas in the code are
 
 ```
 full:     ~ sample + exon + condition:exon
@@ -96,23 +96,23 @@ reduced:  ~ sample + exon
 and the full model, written out, is
 
 ```
-log E[O_s] = log σ_s + γ_s
-log E[Y_s] = log σ_s + γ_s + β + δ·x_s
+log E[A_s] = log σ_s + γ_s
+log E[J_s] = log σ_s + γ_s + β + δ·x_s
 ```
 
 Here is what each term does:
 
 | term | in the R formula | meaning |
 |---|---|---|
-| σ_s | (size factor) | the sample's library-size correction (DESeq2 median-of-ratios on the focal counts), shared by its Y and O and held fixed |
+| σ_s | (size factor) | the sample's library-size correction (DESeq2 median-of-ratios on the focal counts), shared by its J and A and held fixed |
 | γ_s | `sample` | a separate number for every sample: how many reads that sample has at this intron, in total |
-| β | `exon` | baseline log-odds of Y versus O in the reference group |
+| β | `exon` | baseline log-odds of J versus A in the reference group |
 | δ | `condition:exon` | change in that log-odds in the other group; **the tested parameter** |
 
 σ_s and γ_s appear in both lines. Subtract the first line from the second and both cancel:
 
 ```
-log(E[Y_s] / E[O_s]) = β + δ·x_s
+log(E[J_s] / E[A_s]) = β + δ·x_s
 ```
 
 That is the equation from Step 4. **So γ is how the model handles depth:** each sample gets its own depth term,
@@ -131,14 +131,14 @@ wobble to expect by chance; otherwise any difference would look significant.
   variation:
 
   ```
-  Y_s ~ NB(mean μ^Y_s, dispersion α)      O_s ~ NB(mean μ^O_s, dispersion α)
+  J_s ~ NB(mean μ^J_s, dispersion α)      A_s ~ NB(mean μ^A_s, dispersion α)
   Var = μ + α·μ²
   ```
 
 - **α** is the **dispersion**:
   - α = 0 means counts vary only by sampling chance (Poisson);
   - a larger α means replicates disagree more than chance alone would explain.
-- α is estimated per intron and shared by Y and O. DEXSeq (through DESeq2) borrows strength across all introns,
+- α is estimated per intron and shared by J and A. DEXSeq (through DESeq2) borrows strength across all introns,
   pulling noisy estimates toward a typical value. This matters with only 3 replicates.
 
 **In practice:** the same drop from 90% to 60% is convincing if the replicates are tight and unconvincing if they
@@ -164,7 +164,7 @@ at least as well, because it has an extra knob. The question is whether it fits 
 
 Λ is reported in the `LR` column and its p-value in `PValue`.
 
-An intron with no alternative reads in any sample (O = 0 everywhere) has nothing to compare against. DEXSeq gives
+An intron with no alternative reads in any sample (A = 0 everywhere) has nothing to compare against. DEXSeq gives
 it no p-value, and it counts as untested.
 
 ## Step 8: many introns at once
@@ -185,7 +185,7 @@ Suppose some samples were prepared on a different day, and that day shifts the s
 be added to the log-odds:
 
 ```
-log(E[Y_s] / E[O_s]) = β + η_batch(s) + δ·x_s
+log(E[J_s] / E[A_s]) = β + η_batch(s) + δ·x_s
 ```
 
 - **η** soaks up the batch's effect on the share.
@@ -222,7 +222,7 @@ the two scales relate.
 
 ## Summary
 
-For each intron, DSF compares the reads that use it (Y) with the reads that do something else there (O), in every
+For each intron, DSF compares the reads that use it (J) with the reads that do something else there (A), in every
 sample. It models the log of their ratio as a baseline (β) plus a group effect (δ). A depth term per sample (γ)
 makes depth differences cancel, and the dispersion (α) sets how much replicates are allowed to disagree. A
 likelihood-ratio test asks whether letting δ differ from 0 explains the counts significantly better. After
@@ -233,19 +233,19 @@ ratio (`logFC`) and a `delta_PSI`.
 
 ```
 Counts, intron i, sample s:
-  Y_is ~ NB(μ^Y_is, α_i)            focal junction reads
-  O_is ~ NB(μ^O_is, α_i)            alternative reads, O_is = max(0, D_is − Y_is)
+  J_is ~ NB(μ^J_is, α_i)            focal junction reads
+  A_is ~ NB(μ^A_is, α_i)            alternative reads, A_is = max(0, D_is − J_is)
   Var = μ + α_i·μ²
 
 Full model     (~ sample + exon + condition:exon)
-  log μ^O_is = log σ_s + γ_is
-  log μ^Y_is = log σ_s + γ_is + β_i + δ_i·x_s
-  ⇒ log(μ^Y_is / μ^O_is) = β_i + δ_i·x_s
+  log μ^A_is = log σ_s + γ_is
+  log μ^J_is = log σ_s + γ_is + β_i + δ_i·x_s
+  ⇒ log(μ^J_is / μ^A_is) = β_i + δ_i·x_s
 
 Reduced model  (~ sample + exon):   δ_i = 0
 
 Test:  Λ_i = 2·[ℓ_full − ℓ_reduced] ~ χ²₁ under H₀: δ_i = 0;  BH over the filtered introns
 
 With covariates (batch:exon, covariate:exon, sv:exon):
-  log(μ^Y_is / μ^O_is) = β_i + η_b(s) + Σ_k λ_k·z_ks + δ_i·x_s
+  log(μ^J_is / μ^A_is) = β_i + η_b(s) + Σ_k λ_k·z_ks + δ_i·x_s
 ```
