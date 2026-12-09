@@ -93,10 +93,13 @@ def _run_samtools_depth(bam_file, windows, min_mapping_quality, workdir):
     bed_file = os.path.join(workdir, "depth_windows.bed")
     _write_bed(bed_file, windows)
 
+    # Zero-depth positions are not reported (no -a/-aa): a missing position reads
+    # as depth 0 in _max_depth, so the window maxima are unchanged. With -aa,
+    # samtools walks every position of every window/contig and the run was ~9x
+    # slower on a chr1 test BAM. Output is streamed rather than captured whole.
     cmd = [
         "samtools",
         "depth",
-        "-aa",
         "-s",
         "-Q",
         str(int(min_mapping_quality)),
@@ -107,19 +110,17 @@ def _run_samtools_depth(bam_file, windows, min_mapping_quality, workdir):
         bam_file,
     ]
     logger.info("Running samtools depth for targeted depth windows")
-    result = subprocess.run(cmd, check=True, text=True, stdout=subprocess.PIPE)
-
     depth_by_pos = {}
-    for line in result.stdout.splitlines():
-        if not line:
-            continue
-        fields = line.split("\t")
-        if len(fields) < 3:
-            continue
-        chrom = fields[0]
-        pos1 = int(fields[1])
-        depth = int(fields[2])
-        depth_by_pos[(chrom, pos1)] = depth
+    with subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, bufsize=1 << 20) as proc:
+        for line in proc.stdout:
+            fields = line.split("\t", 3)
+            if len(fields) < 3:
+                continue
+            depth = int(fields[2])
+            if depth:
+                depth_by_pos[(fields[0], int(fields[1]))] = depth
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
     return depth_by_pos
 
 

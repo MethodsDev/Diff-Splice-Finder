@@ -81,79 +81,107 @@ def main():
             file=sys.stderr,
         )
 
-    intron_counts_matrix_data = defaultdict(lambda: defaultdict(int))
-    intron_offsets_matrix_data = defaultdict(lambda: defaultdict(int))
-    intron_depth_matrix_data = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+    # Per sample: intron_token -> count, and per depth column: intron_token -> max value.
+    # Only observed (intron, sample) entries are stored; absent entries are written as 0.
+    sample_counts = {}
+    sample_offsets = {}
+    sample_depths = {}
     intron_ids = set()
     saw_offsets = False
     saw_depth_columns = set()
+    seen_samples = set()
 
     for intron_file in intron_files:
         sample_name = os.path.basename(intron_file)
         sample_name = sample_name.split(".")[0]
 
         logger.info("Parsing {}".format(intron_file))
-        
+
         # Handle both plain and gzipped files
         if intron_file.endswith('.gz'):
             fh = gzip.open(intron_file, "rt")
         else:
             fh = open(intron_file, "rt")
-        
+
         with fh:
-            reader = csv.DictReader(fh, delimiter="\t")
-            for row in reader:
+            header_line = fh.readline()
+            if not header_line.strip():
+                continue
+            header = header_line.rstrip("\n").split("\t")
+            counts = sample_counts.setdefault(sample_name, {})
+            offsets = sample_offsets.setdefault(sample_name, {})
+            depths = sample_depths.setdefault(sample_name, {})
+            col_idx = {name: idx for idx, name in enumerate(header)}
+            intron_idx = col_idx["intron"]
+            pair_idx = col_idx["splice_pair"]
+            flag_idx = col_idx["splice_flag"]
+            count_idx = col_idx["count"]
+            offset_idx = col_idx.get("site_depth_offset")
+            depth_cols = [
+                (col, col_idx[col]) for col in sorted(DEPTH_MATRIX_COLUMNS) if col in col_idx
+            ]
+            for col, _ in depth_cols:
+                depths.setdefault(col, {})
 
-                intron = row["intron"]
-                splice_pair = row["splice_pair"]
-                splice_flag = row["splice_flag"]
+            saw_row = sample_name in seen_samples
+            for line in fh:
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) < len(header):
+                    fields += [""] * (len(header) - len(fields))
 
-                count = int(row["count"])
-                site_depth_offset = row.get("site_depth_offset")
-
-                intron_token = "^".join([intron, splice_pair, splice_flag])
-
+                intron_token = "^".join(
+                    (fields[intron_idx], fields[pair_idx], fields[flag_idx])
+                )
                 intron_ids.add(intron_token)
-                intron_counts_matrix_data[sample_name][intron_token] += count
-                if site_depth_offset is not None and str(site_depth_offset).strip():
-                    saw_offsets = True
-                    intron_offsets_matrix_data[sample_name][intron_token] = max(
-                        intron_offsets_matrix_data[sample_name][intron_token],
-                        int(float(site_depth_offset)),
-                    )
+                saw_row = True
+                count = int(fields[count_idx])
+                if count:  # zeros are not stored; absent entries are written as 0
+                    counts[intron_token] = counts.get(intron_token, 0) + count
 
-                for col in DEPTH_MATRIX_COLUMNS:
-                    value = row.get(col)
-                    if value is None or not str(value).strip():
+                if offset_idx is not None:
+                    value = fields[offset_idx].strip()
+                    if value:
+                        saw_offsets = True
+                        numeric_value = int(float(value))
+                        if numeric_value > offsets.get(intron_token, 0):
+                            offsets[intron_token] = numeric_value
+
+                for col, idx in depth_cols:
+                    value = fields[idx].strip()
+                    if not value:
                         continue
                     try:
                         numeric_value = int(float(value))
                     except ValueError:
                         continue
                     saw_depth_columns.add(col)
-                    intron_depth_matrix_data[col][sample_name][intron_token] = max(
-                        intron_depth_matrix_data[col][sample_name][intron_token],
-                        numeric_value,
-                    )
+                    col_values = depths[col]
+                    if numeric_value > col_values.get(intron_token, 0):
+                        col_values[intron_token] = numeric_value
+
+            if saw_row:
+                seen_samples.add(sample_name)
+            else:
+                # A sample with no intron rows gets no matrix column (as before).
+                del sample_counts[sample_name], sample_offsets[sample_name], sample_depths[sample_name]
+
+    sample_names = list(sample_counts.keys())
+    sorted_intron_ids = sorted(intron_ids)
+
+    def write_matrix(path, per_sample_values):
+        columns = [per_sample_values[sample_name] for sample_name in sample_names]
+        with open(path, "wt") as ofh:
+            ofh.write("\t" + "\t".join(sample_names) + "\n")
+            ofh.writelines(
+                intron_id
+                + "\t"
+                + "\t".join([str(values.get(intron_id, 0)) for values in columns])
+                + "\n"
+                for intron_id in sorted_intron_ids
+            )
 
     logger.info("-writing output intron count matrix {}".format(output_matrix))
-
-    with open(output_matrix, "wt") as counts_ofh:
-
-        sample_names = list(intron_counts_matrix_data.keys())
-
-        print("\t" + "\t".join(sample_names), file=counts_ofh)
-
-        for intron_id in sorted(intron_ids):
-            count_vals = [intron_id]
-
-            for sample_name in sample_names:
-                intron_id_sample_count = intron_counts_matrix_data[sample_name][
-                    intron_id
-                ]
-                count_vals.append(str(intron_id_sample_count))
-
-            print("\t".join(count_vals), file=counts_ofh)
+    write_matrix(output_matrix, sample_counts)
 
     if saw_offsets:
         if not output_offset_matrix:
@@ -163,21 +191,14 @@ def main():
                 output_offset_matrix = output_matrix + ".offsets.tsv"
 
         logger.info("-writing output site-depth offset matrix {}".format(output_offset_matrix))
-        missing_offsets = 0
-
-        with open(output_offset_matrix, "wt") as offsets_ofh:
-            print("\t" + "\t".join(sample_names), file=offsets_ofh)
-
-            for intron_id in sorted(intron_ids):
-                offset_vals = [intron_id]
-
-                for sample_name in sample_names:
-                    offset_val = intron_offsets_matrix_data[sample_name][intron_id]
-                    if offset_val == 0 and intron_counts_matrix_data[sample_name][intron_id] == 0:
-                        missing_offsets += 1
-                    offset_vals.append(str(offset_val))
-
-                print("\t".join(offset_vals), file=offsets_ofh)
+        missing_offsets = sum(
+            1
+            for sample_name in sample_names
+            for intron_id in sorted_intron_ids
+            if sample_offsets[sample_name].get(intron_id, 0) == 0
+            and sample_counts[sample_name].get(intron_id, 0) == 0
+        )
+        write_matrix(output_offset_matrix, sample_offsets)
 
         if missing_offsets:
             logger.warning(
@@ -203,13 +224,10 @@ def main():
             # mode selection can use uniform names.
             depth_matrix = f"{depth_prefix}.{col}.matrix"
             logger.info("-writing depth matrix {} for column {}".format(depth_matrix, col))
-            with open(depth_matrix, "wt") as depth_ofh:
-                print("\t" + "\t".join(sample_names), file=depth_ofh)
-                for intron_id in sorted(intron_ids):
-                    vals = [intron_id]
-                    for sample_name in sample_names:
-                        vals.append(str(intron_depth_matrix_data[col][sample_name][intron_id]))
-                    print("\t".join(vals), file=depth_ofh)
+            write_matrix(
+                depth_matrix,
+                {name: sample_depths[name].get(col, {}) for name in sample_names},
+            )
 
     return
 

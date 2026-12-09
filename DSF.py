@@ -16,6 +16,7 @@ import os
 import argparse
 import logging
 import subprocess
+import concurrent.futures
 import glob
 import shlex
 import re
@@ -173,6 +174,23 @@ def run_command(cmd, description, skip_if_exists=None):
             self.stderr = ""
     
     return Result(process.returncode, ''.join(output_lines))
+
+
+def run_commands_parallel(jobs, n_jobs):
+    """
+    Run (cmd, description, skip_if_exists) jobs with up to n_jobs at a time.
+    """
+    if n_jobs <= 1 or len(jobs) <= 1:
+        for cmd, description, skip_if_exists in jobs:
+            run_command(cmd, description, skip_if_exists=skip_if_exists)
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_jobs) as pool:
+        futures = [
+            pool.submit(run_command, cmd, description, skip_if_exists)
+            for cmd, description, skip_if_exists in jobs
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            future.result()
 
 
 def parse_contrast(contrast):
@@ -776,6 +794,7 @@ def prepare_inputs_from_bam_manifest(
     min_mapping_quality=60,
     site_depth_strand_mode="unstranded",
     strict_overhang=6,
+    cpu=1,
 ):
     """
     Count introns from BAMs and build count/depth denominator matrices.
@@ -843,34 +862,46 @@ def prepare_inputs_from_bam_manifest(
             f"--retained_depth_window_radius {int(retained_depth_window_radius)} "
         )
 
-    logger.info("Counting observed introns from BAMs (discovery pass)")
+    count_script = shlex.quote(os.path.join(util_dir, "count_introns_from_bam.py"))
+    common_args = (
+        f"--genome_fa {shlex.quote(genome_fa)} "
+        f"--site_depth_window_radius {int(site_depth_window_radius)} "
+        f"--retained_depth_inner_offset {int(retained_depth_inner_offset)} "
+        f"{retained_depth_window_arg}"
+        f"--min_mapping_quality {int(min_mapping_quality)} "
+        f"--site_depth_strand_mode {shlex.quote(site_depth_strand_mode)} "
+    )
+    # Samples are counted in parallel; leftover cores go to per-contig junction counting.
+    n_jobs = max(1, min(int(cpu), len(manifest_df)))
+    per_job_cpu = max(1, int(cpu) // n_jobs)
+
+    def count_cmd(extra_args, output_file):
+        # Write to a temporary file and rename on success, so an interrupted run
+        # never leaves a partial .introns file that a resumed run would skip.
+        tmp_file = f"{output_file}.tmp"
+        return (
+            f"{shlex.quote(sys.executable)} {count_script} {common_args}{extra_args}"
+            f"> {shlex.quote(tmp_file)} && mv -f {shlex.quote(tmp_file)} {shlex.quote(output_file)}"
+        )
+
+    # Discovery pass: junction counts only. Its job is to define the shared intron
+    # list; depth columns are computed once, in the targeted pass.
+    logger.info(f"Counting observed introns from BAMs (discovery pass; {n_jobs} parallel jobs)")
+    jobs = []
     for _, row in manifest_df.iterrows():
         sample_id = row["replicate_id"]
         sample_token = sanitize_filename_token(sample_id)
-        bam_file = row["bam_file"]
         output_file = os.path.join(discovery_dir, f"{sample_token}.introns")
         discovery_files.append(output_file)
-
-        cmd = (
-            f"{shlex.quote(sys.executable)} "
-            f"{shlex.quote(os.path.join(util_dir, 'count_introns_from_bam.py'))} "
-            f"--genome_fa {shlex.quote(genome_fa)} "
-            f"--bam {shlex.quote(bam_file)} "
-            f"--site_depth_window_radius {int(site_depth_window_radius)} "
-            f"--retained_depth_inner_offset {int(retained_depth_inner_offset)} "
-            f"{retained_depth_window_arg}"
-            f"--min_mapping_quality {int(min_mapping_quality)} "
-            f"--site_depth_strand_mode {shlex.quote(site_depth_strand_mode)} "
-            f"> {shlex.quote(output_file)}"
+        cmd = count_cmd(
+            f"--bam {shlex.quote(row['bam_file'])} --counts_only --cpu {per_job_cpu} ",
+            output_file,
         )
-        run_command(
-            cmd,
-            f"Counting introns for {sample_id} (discovery)",
-            skip_if_exists=None if force_rerun else output_file,
-        )
+        jobs.append((cmd, f"Counting introns for {sample_id} (discovery)",
+                     None if force_rerun else output_file))
+    run_commands_parallel(jobs, n_jobs)
 
     discovery_matrix = os.path.join(input_dir, "discovery_intron_counts.matrix")
-    discovery_offset_matrix = os.path.join(input_dir, "discovery_intron_counts.offsets.matrix")
     cmd = [
         sys.executable,
         os.path.join(util_dir, "build_intron_count_matrix.py"),
@@ -878,8 +909,6 @@ def prepare_inputs_from_bam_manifest(
         *discovery_files,
         "--output_matrix",
         discovery_matrix,
-        "--output_offset_matrix",
-        discovery_offset_matrix,
     ]
     run_command(
         cmd,
@@ -887,32 +916,25 @@ def prepare_inputs_from_bam_manifest(
         skip_if_exists=None if force_rerun else discovery_matrix,
     )
 
-    logger.info("Counting target introns from BAMs (complete depth-column pass)")
-    for _, row in manifest_df.iterrows():
+    # Targeted pass: every shared intron in every sample. Junction counts are
+    # reused from the sample's discovery file (same BAM and MAPQ filter), so the
+    # BAM is read here only for the depth columns.
+    logger.info(f"Counting target introns from BAMs (complete depth-column pass; {n_jobs} parallel jobs)")
+    jobs = []
+    for (_, row), discovery_file in zip(manifest_df.iterrows(), discovery_files):
         sample_id = row["replicate_id"]
         sample_token = sanitize_filename_token(sample_id)
-        bam_file = row["bam_file"]
         output_file = os.path.join(targeted_dir, f"{sample_token}.introns")
         targeted_files.append(output_file)
-
-        cmd = (
-            f"{shlex.quote(sys.executable)} "
-            f"{shlex.quote(os.path.join(util_dir, 'count_introns_from_bam.py'))} "
-            f"--genome_fa {shlex.quote(genome_fa)} "
-            f"--bam {shlex.quote(bam_file)} "
+        cmd = count_cmd(
+            f"--bam {shlex.quote(row['bam_file'])} "
             f"--target_introns {shlex.quote(discovery_matrix)} "
-            f"--site_depth_window_radius {int(site_depth_window_radius)} "
-            f"--retained_depth_inner_offset {int(retained_depth_inner_offset)} "
-            f"{retained_depth_window_arg}"
-            f"--min_mapping_quality {int(min_mapping_quality)} "
-            f"--site_depth_strand_mode {shlex.quote(site_depth_strand_mode)} "
-            f"> {shlex.quote(output_file)}"
+            f"--intron_counts {shlex.quote(discovery_file)} ",
+            output_file,
         )
-        run_command(
-            cmd,
-            f"Counting introns for {sample_id} (targeted)",
-            skip_if_exists=None if force_rerun else output_file,
-        )
+        jobs.append((cmd, f"Counting introns for {sample_id} (targeted)",
+                     None if force_rerun else output_file))
+    run_commands_parallel(jobs, n_jobs)
 
     final_matrix = os.path.join(input_dir, "intron_counts.matrix")
     final_offset_matrix = os.path.join(input_dir, "intron_counts.offsets.matrix")
@@ -1631,7 +1653,7 @@ def main():
         "--cpu",
         type=int,
         default=1,
-        help="Accepted for compatibility; the streamlined pipeline runs one contrast per invocation",
+        help="Parallel jobs for BAM intron counting (samples in parallel, then contigs within a sample)",
     )
     
     parser.add_argument(
@@ -1755,6 +1777,7 @@ def main():
             min_mapping_quality=args.site_depth_min_mapq,
             site_depth_strand_mode=args.site_depth_strand_mode,
             strict_overhang=args.strict_overhang,
+            cpu=args.cpu,
         )
         matrix_file = prepared_inputs["matrix"]
         samples_file = prepared_inputs["samples"]

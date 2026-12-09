@@ -4,6 +4,24 @@ Diff-Splice-Finder release history
 Versions follow the Docker image tags (Docker/VERSION.txt); DSF.py --version reports the same number.
 Git tags are v<version>.
 
+Unreleased (branch perf-bam-counting)
+-------------------------------------
+Faster BAM intron counting; output matrices are byte-identical to 0.0.9.
+
+- Retained/adjacent depth windows: samtools depth runs without -aa (zero-depth positions were
+  already read as 0) and its output is streamed. About 9x faster on a chr1 test BAM.
+- Discovery pass counts junctions only (--counts_only); its depth columns were never used.
+- Targeted pass reuses the sample's discovery junction counts (--intron_counts), so each BAM
+  is read once for junctions and once for depth (was twice each).
+- Junction counting walks the CIGAR directly instead of calling find_introns() per read;
+  count_introns_from_bam.py --cpu counts contigs in parallel.
+- DSF.py --cpu now runs samples in parallel during BAM counting; per-sample .introns files are
+  written to a temporary file and renamed, so an interrupted run cannot leave a partial file
+  that resume would skip.
+- build_intron_count_matrix.py stores only non-zero entries and parses rows directly.
+- 4 samples, 4 parallel jobs, loaded host: PacBio sim 22.0 -> 6.4 min wall (CPU 3.3x less);
+  Illumina PE (TDP-43 KD) 32.0 -> 9.1 min wall (CPU 3.9x less, peak RSS 4.7 -> 2.7 GB).
+
 0.0.9 (2026-12-01)
 ------------------
 New default prefilter: presence-only alternative filter plus a testability filter (Tarone 1990,

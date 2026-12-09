@@ -5,6 +5,7 @@ import pysam
 from collections import defaultdict
 import logging
 import argparse
+import multiprocessing
 
 from depth_windows import compute_depth_columns
 from site_depth import STRAND_MODES, write_strand_partitioned_bams
@@ -100,6 +101,33 @@ def main():
     )
 
     parser.add_argument(
+        "--cpu",
+        type=int,
+        default=1,
+        help="Worker processes for junction counting (contigs are counted in parallel)",
+    )
+
+    parser.add_argument(
+        "--counts_only",
+        action="store_true",
+        help=(
+            "Report only intron, splice_pair, splice_flag and count (no depth columns). "
+            "Used for the discovery pass, whose depth columns are not needed."
+        ),
+    )
+
+    parser.add_argument(
+        "--intron_counts",
+        type=str,
+        default=None,
+        help=(
+            "Take junction counts from an existing .introns file for this BAM (for example "
+            "the discovery-pass output, made with the same --min_mapping_quality) instead of "
+            "re-reading junctions from the BAM. The BAM is still used for depth columns."
+        ),
+    )
+
+    parser.add_argument(
         "--strand_bam_prefix",
         type=str,
         default=None,
@@ -123,11 +151,15 @@ def main():
 
     intron_counter = defaultdict(lambda: defaultdict(int))
 
-    evaluate_introns_from_bam_file(
-        bam_file,
-        intron_counter,
-        min_mapping_quality=args.min_mapping_quality,
-    )
+    if args.intron_counts:
+        load_intron_counts(args.intron_counts, intron_counter)
+    else:
+        evaluate_introns_from_bam_file(
+            bam_file,
+            intron_counter,
+            min_mapping_quality=args.min_mapping_quality,
+            cpu=args.cpu,
+        )
 
     target_introns = load_target_introns(args.target_introns) if args.target_introns else set()
     if target_introns:
@@ -173,6 +205,19 @@ def main():
                 (lend, strand),
                 (rend, strand),
             ]
+
+    if args.counts_only:
+        print("\t".join(["intron", "splice_pair", "splice_flag", "count"]))
+        for chrom, chrom_introns in report_introns_by_chrom.items():
+            if "_" in chrom:
+                continue
+            for intron in sorted(chrom_introns):
+                annotation = intron_annotations[intron]
+                print(
+                    f"{intron}\t{annotation['splice_pair']}\t{annotation['splice_flag']}\t"
+                    f"{intron_counter[chrom][intron]}"
+                )
+        return
 
     intron_to_strand = {
         intron: annotation["strand"]
@@ -339,32 +384,95 @@ def load_target_introns(target_introns_file):
     return target_introns
 
 
-def evaluate_introns_from_bam_file(bam_filename, intron_counter, min_mapping_quality=MIN_MAPPING_QUALITY):
+def load_intron_counts(intron_file, intron_counter):
+    """
+    Load junction counts (intron and count columns) from an existing .introns file.
+    """
+    logger.info(f"-loading junction counts from {intron_file}")
+    with open(intron_file, "rt") as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+        intron_idx = header.index("intron")
+        count_idx = header.index("count")
+        for line in fh:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) <= max(intron_idx, count_idx):
+                continue
+            intron = fields[intron_idx].split("^", 1)[0]
+            chrom = intron.split(":", 1)[0]
+            intron_counter[chrom][intron] += int(fields[count_idx])
+
+
+# CIGAR operations that consume the reference: M, D, =, X. N (3) is the intron.
+_REF_ADVANCE_OPS = frozenset((0, 2, 7, 8))
+_BAM_CREF_SKIP = 3
+_SKIP_FLAGS = 0x4 | 0x100  # unmapped, secondary
+
+
+def _count_junctions(bam_filename, min_mapping_quality, chrom=None):
+    """
+    Return {(chrom, start0, end): count} for split reads in one contig (or the whole BAM).
+    """
+    junction_counts = defaultdict(int)
+    ref_advance = _REF_ADVANCE_OPS
+    with pysam.AlignmentFile(bam_filename, "rb") as bam_reader:
+        references = bam_reader.references
+        reads = bam_reader.fetch(chrom) if chrom is not None else bam_reader.fetch()
+        for read in reads:
+            if read.flag & _SKIP_FLAGS or read.mapping_quality < min_mapping_quality:
+                continue
+            cigar = read.cigartuples
+            if cigar is None:
+                continue
+            pos = read.reference_start
+            tid = read.reference_id
+            for op, length in cigar:
+                if op in ref_advance:
+                    pos += length
+                elif op == _BAM_CREF_SKIP:
+                    junction_counts[(tid, pos, pos + length)] += 1
+                    pos += length
+    return {(references[tid], start0, end): n for (tid, start0, end), n in junction_counts.items()}
+
+
+def _count_junctions_star(args):
+    return _count_junctions(*args)
+
+
+def evaluate_introns_from_bam_file(
+    bam_filename, intron_counter, min_mapping_quality=MIN_MAPPING_QUALITY, cpu=1
+):
+    """
+    Count split-read junctions (CIGAR N operations) per intron.
+
+    Same reads and intron coordinates as pysam's find_introns() on each read
+    (unmapped and secondary alignments and reads below min_mapping_quality are
+    skipped), but walks the CIGAR directly and keys on integer tuples, formatting
+    intron IDs once per distinct intron rather than once per read. With cpu > 1,
+    contigs are counted in parallel worker processes.
+    """
 
     logger.info("-searching bam file")
 
-    bam_reader = pysam.AlignmentFile(bam_filename, "rb")
-    for read in bam_reader.fetch():
-        if read.is_unmapped:
-            continue
+    if cpu > 1:
+        with pysam.AlignmentFile(bam_filename, "rb") as bam_reader:
+            header_order = [stat.contig for stat in bam_reader.get_index_statistics() if stat.mapped > 0]
+            lengths = {contig: bam_reader.get_reference_length(contig) for contig in header_order}
+        # Largest contigs first for load balance; merge back in BAM header order so
+        # the output is identical to the single-process run.
+        tasks = [
+            (bam_filename, min_mapping_quality, contig)
+            for contig in sorted(header_order, key=lambda contig: -lengths[contig])
+        ]
+        ctx = multiprocessing.get_context("fork")
+        with ctx.Pool(min(cpu, max(1, len(tasks)))) as pool:
+            by_contig = dict(zip((task[2] for task in tasks), pool.map(_count_junctions_star, tasks, chunksize=1)))
+        results = [by_contig[contig] for contig in header_order]
+    else:
+        results = [_count_junctions(bam_filename, min_mapping_quality)]
 
-        if read.mapping_quality < min_mapping_quality:
-            continue
-
-        if read.is_secondary:
-            continue
-
-        chrom = bam_reader.get_reference_name(read.reference_id)
-
-        introns = bam_reader.find_introns([read])
-
-        for coordpair in introns.keys():
-            lend, rend = coordpair
-            lend += 1
-
-            intron_key = f"{chrom}:{lend}-{rend}"
-
-            intron_counter[chrom][intron_key] += 1
+    for junction_counts in results:
+        for (chrom, start0, end), count in junction_counts.items():
+            intron_counter[chrom][f"{chrom}:{start0 + 1}-{end}"] += count
 
     return
 
