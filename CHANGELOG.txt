@@ -19,6 +19,9 @@ Faster BAM intron counting; output matrices are byte-identical to 0.0.9.
   written to a temporary file and renamed, so an interrupted run cannot leave a partial file
   that resume would skip.
 - build_intron_count_matrix.py stores only non-zero entries and parses rows directly.
+- Removed unused code: the hidden --strict_overhang option (accepted but never used) and
+  util/strict_splice_depth.py with its test. The retained term R is window depth from
+  samtools depth, as in 0.0.9; a spanning-read retained count is not implemented.
 - 4 samples, 4 parallel jobs, loaded host: PacBio sim 22.0 -> 6.4 min wall (CPU 3.3x less);
   Illumina PE (TDP-43 KD) 32.0 -> 9.1 min wall (CPU 3.9x less, peak RSS 4.7 -> 2.7 GB).
 

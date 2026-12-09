@@ -793,7 +793,6 @@ def prepare_inputs_from_bam_manifest(
     retained_depth_window_radius=None,
     min_mapping_quality=60,
     site_depth_strand_mode="unstranded",
-    strict_overhang=6,
     cpu=1,
 ):
     """
@@ -1700,13 +1699,6 @@ def main():
         ),
     )
 
-    parser.add_argument(
-        "--strict_overhang",
-        type=int,
-        default=6,
-        help=argparse.SUPPRESS,
-    )
-    
     intx_engine_was_provided = any(
         arg == "--intx_engine" or arg.startswith("--intx_engine=")
         for arg in sys.argv[1:]
@@ -1776,7 +1768,6 @@ def main():
             retained_depth_window_radius=args.retained_depth_window_radius,
             min_mapping_quality=args.site_depth_min_mapq,
             site_depth_strand_mode=args.site_depth_strand_mode,
-            strict_overhang=args.strict_overhang,
             cpu=args.cpu,
         )
         matrix_file = prepared_inputs["matrix"]
