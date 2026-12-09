@@ -326,6 +326,13 @@ denominator. Use `unstranded` for unstranded libraries.
 When the intron-counting WDL is run with a stranded mode, it also returns
 `*.transcript_plus.bam(.bai)` and `*.transcript_minus.bam(.bai)` files.
 
+To count a cohort in two passes, as `DSF.py` does, run the WDL once per sample
+with `counts_only = true` (junction counts only), build the discovery matrix
+from those files, then run it again with `target_introns` set to that matrix and
+`intron_counts` set to the sample's discovery output (`.gz` is fine). The second
+pass then reads the BAM only for the depth columns. The task's `cpu` input sets
+`--cpu` (contigs counted in parallel).
+
 **Note**: The pipeline automatically handles gzipped input files (`.gz` extension).
 
 ### 2. Create Sample Metadata

@@ -4,9 +4,10 @@ Diff-Splice-Finder release history
 Versions follow the Docker image tags (Docker/VERSION.txt); DSF.py --version reports the same number.
 Git tags are v<version>.
 
-Unreleased (branch perf-bam-counting)
--------------------------------------
-Faster BAM intron counting; output matrices are byte-identical to 0.0.9.
+0.0.10 (2026-12-09)
+-------------------
+Faster BAM intron counting; output matrices are byte-identical to 0.0.9. No changes to the
+analysis, its defaults or its results.
 
 - Retained/adjacent depth windows: samtools depth runs without -aa (zero-depth positions were
   already read as 0) and its output is streamed. About 9x faster on a chr1 test BAM.
@@ -26,6 +27,12 @@ Faster BAM intron counting; output matrices are byte-identical to 0.0.9.
   Illumina PE (TDP-43 KD) 32.0 -> 9.1 min wall (CPU 3.9x less, peak RSS 4.7 -> 2.7 GB).
   RF-stranded, 2 TDP-43 KD samples (--cpu 8): 79 -> 27 min wall (CPU 2.7x less). All 13
   matrices byte-identical to 0.0.9 in every comparison.
+- --target_introns and --intron_counts accept gzipped (.gz) files.
+
+Docker
+- WDL/count_introns.wdl uses image 0.0.10, passes the task's cpu to --cpu, and has new inputs
+  counts_only and intron_counts for the two-pass counting that DSF.py does. The WDL execution
+  test runs the two passes and checks them against a single targeted pass.
 
 0.0.9 (2026-12-01)
 ------------------

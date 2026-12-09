@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import sys, os, re
+import gzip
 import pysam
 from collections import defaultdict
 import logging
@@ -358,13 +359,20 @@ def infer_splice_strand(splice_pair):
     return "?"
 
 
+def _open_text(path):
+    """Open a plain or gzipped (.gz) text file for reading."""
+    if path.endswith(".gz"):
+        return gzip.open(path, "rt")
+    return open(path, "rt")
+
+
 def load_target_introns(target_introns_file):
     """
     Load target introns from a one-column list or a matrix whose first column is
     intron IDs.
     """
     target_introns = set()
-    with open(target_introns_file, "rt") as fh:
+    with _open_text(target_introns_file) as fh:
         header = fh.readline()
         if not header:
             return target_introns
@@ -389,7 +397,7 @@ def load_intron_counts(intron_file, intron_counter):
     Load junction counts (intron and count columns) from an existing .introns file.
     """
     logger.info(f"-loading junction counts from {intron_file}")
-    with open(intron_file, "rt") as fh:
+    with _open_text(intron_file) as fh:
         header = fh.readline().rstrip("\n").split("\t")
         intron_idx = header.index("intron")
         count_idx = header.index("count")

@@ -75,7 +75,7 @@ def check_prerequisites():
             raise FileNotFoundError(f"Missing required fixture: {path}")
 
 
-def run_workflow(run_dir, strand_mode):
+def run_workflow(run_dir, strand_mode, extra_inputs=None):
     """Run the workflow and return the parsed outputs.json object."""
     inputs = {
         "CountIntrons.sample_id": SAMPLE_ID,
@@ -86,6 +86,7 @@ def run_workflow(run_dir, strand_mode):
         "CountIntrons.site_depth_strand_mode": strand_mode,
         "CountIntrons.docker": IMAGE,
     }
+    inputs.update(extra_inputs or {})
     inputs_path = os.path.join(run_dir, "inputs.json")
     with open(inputs_path, "wt") as fh:
         json.dump(inputs, fh)
@@ -194,18 +195,53 @@ def validate_stranded(outputs):
     print("  stranded (F): introns.gz + transcript_{plus,minus}.bam(.bai) globs OK")
 
 
+def validate_two_pass(discovery_outputs, targeted_outputs, single_pass_outputs):
+    """Discovery (counts_only) then targeted (intron_counts) must equal a single pass."""
+    disc_header, disc_rows = read_introns(discovery_outputs["CountIntrons.introns"])
+    if disc_header != ["intron", "splice_pair", "splice_flag", "count"]:
+        raise AssertionError(f"counts_only header unexpected: {disc_header}")
+    for intron, expected_count in EXPECTED_COUNTS.items():
+        if int(disc_rows[intron]["count"]) != expected_count:
+            raise AssertionError(f"counts_only {intron}: got {disc_rows[intron]['count']}")
+    if discovery_outputs["CountIntrons.strand_bams"]:
+        raise AssertionError("counts_only run unexpectedly produced strand_bams")
+
+    targeted = read_introns(targeted_outputs["CountIntrons.introns"])
+    single = read_introns(single_pass_outputs["CountIntrons.introns"])
+    if targeted != single:
+        raise AssertionError("targeted pass with intron_counts differs from a single targeted pass")
+    print("  two-pass: counts_only + intron_counts (.gz) match a single targeted pass")
+
+
 def main():
     check_prerequisites()
     print(f"Running WDL execution test with image: {IMAGE}")
 
     unstranded_dir = tempfile.mkdtemp(prefix="dsf_wdl_unstranded_")
     stranded_dir = tempfile.mkdtemp(prefix="dsf_wdl_stranded_")
+    discovery_dir = tempfile.mkdtemp(prefix="dsf_wdl_discovery_")
+    targeted_dir = tempfile.mkdtemp(prefix="dsf_wdl_targeted_")
+    single_dir = tempfile.mkdtemp(prefix="dsf_wdl_single_")
     try:
         validate_unstranded(run_workflow(unstranded_dir, "unstranded"))
         validate_stranded(run_workflow(stranded_dir, "F"))
+
+        # Two-pass mode, as DSF.py runs it: discovery counts, then a targeted pass
+        # that reuses them (the gzipped WDL output is fed straight back in).
+        discovery = run_workflow(
+            discovery_dir, "unstranded", {"CountIntrons.counts_only": True, "CountIntrons.cpu": 2}
+        )
+        disc_gz = discovery["CountIntrons.introns"]
+        targeted = run_workflow(
+            targeted_dir,
+            "unstranded",
+            {"CountIntrons.target_introns": disc_gz, "CountIntrons.intron_counts": disc_gz},
+        )
+        single = run_workflow(single_dir, "unstranded", {"CountIntrons.target_introns": disc_gz})
+        validate_two_pass(discovery, targeted, single)
     finally:
-        shutil.rmtree(unstranded_dir, ignore_errors=True)
-        shutil.rmtree(stranded_dir, ignore_errors=True)
+        for d in (unstranded_dir, stranded_dir, discovery_dir, targeted_dir, single_dir):
+            shutil.rmtree(d, ignore_errors=True)
 
     print("WDL count_introns execution test passed")
 

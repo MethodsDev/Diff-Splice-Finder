@@ -8,12 +8,17 @@ workflow CountIntrons {
         File genome_fasta
         File genome_fasta_index
         File? target_introns
+        # Junction counts from an earlier run on this BAM (e.g. the discovery pass, same
+        # min_mapping_quality); the BAM is then read only for depth. Plain or .gz.
+        File? intron_counts
+        # Report junction counts only (discovery pass); no depth columns, no strand BAMs.
+        Boolean counts_only = false
         Int site_depth_window_radius = 10
         Int retained_depth_inner_offset = 20
         Int? retained_depth_window_radius
         Int min_mapping_quality = 60
         String site_depth_strand_mode = "unstranded"
-        String docker = "us-central1-docker.pkg.dev/methods-dev-lab/diff-splice-finder/diff-splice-finder:0.0.9"
+        String docker = "us-central1-docker.pkg.dev/methods-dev-lab/diff-splice-finder/diff-splice-finder:0.0.10"
         Int cpu = 4
         Int memory_gb = 8
         Int disk_gb = 100
@@ -27,6 +32,8 @@ workflow CountIntrons {
             genome_fasta = genome_fasta,
             genome_fasta_index = genome_fasta_index,
             target_introns = target_introns,
+            intron_counts = intron_counts,
+            counts_only = counts_only,
             site_depth_window_radius = site_depth_window_radius,
             retained_depth_inner_offset = retained_depth_inner_offset,
             retained_depth_window_radius = retained_depth_window_radius,
@@ -53,6 +60,8 @@ task CountIntronsFromBam {
         File genome_fasta
         File genome_fasta_index
         File? target_introns
+        File? intron_counts
+        Boolean counts_only
         Int site_depth_window_radius
         Int retained_depth_inner_offset
         Int? retained_depth_window_radius
@@ -83,12 +92,15 @@ task CountIntronsFromBam {
             --bam ~{sample_id}.bam \
             --genome_fa ~{sample_id}.genome.fa \
             ~{if defined(target_introns) then "--target_introns " + select_first([target_introns]) else ""} \
+            ~{if defined(intron_counts) then "--intron_counts " + select_first([intron_counts]) else ""} \
+            ~{if counts_only then "--counts_only" else ""} \
+            --cpu ~{cpu} \
             --site_depth_window_radius ~{site_depth_window_radius} \
             --retained_depth_inner_offset ~{retained_depth_inner_offset} \
             ~{if defined(retained_depth_window_radius) then "--retained_depth_window_radius " + select_first([retained_depth_window_radius]) else ""} \
             --min_mapping_quality ~{min_mapping_quality} \
             --site_depth_strand_mode ~{site_depth_strand_mode} \
-            ~{if site_depth_strand_mode != "unstranded" then "--strand_bam_prefix " + sample_id else ""} \
+            ~{if site_depth_strand_mode != "unstranded" && !counts_only then "--strand_bam_prefix " + sample_id else ""} \
             | gzip -c > ~{output_filename}
     >>>
 
