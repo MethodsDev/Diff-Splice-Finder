@@ -1793,6 +1793,166 @@ def run_single_cell(args, parser):
         logger.info(f"Combined results: {os.path.join(args.output_dir, 'sc_results.all.tsv')}")
 
 
+def _util_import(name):
+    util_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "util")
+    if util_dir not in sys.path:
+        sys.path.insert(0, util_dir)
+    import importlib
+    return importlib.import_module(name)
+
+
+def validate_pseudo_args(args, parser):
+    if args.n_pseudoreps < 2:
+        parser.error("--n_pseudoreps must be at least 2")
+    if not 1 <= args.min_stable_seeds <= args.n_seeds:
+        parser.error("--min_stable_seeds must be between 1 and --n_seeds")
+    if args.null_split and (args.shuffle_control or args.contrasts_file or (args.contrast not in (None, "all"))):
+        parser.error("--null_split is a control run of its own: do not combine it with --contrast, "
+                     "--contrasts_file or --shuffle_control")
+    if args.contrasts_file and args.contrast not in (None, "all"):
+        parser.error("give either --contrast or --contrasts_file")
+
+
+def run_single_cell_pseudo(args, parser):
+    """
+    Single-cell introns with pseudo-replicates (--single_cell --replicates pseudo): for each contrast between two
+    cell groups of one specimen, deal each side's cells into --n_pseudoreps pseudo-replicates, run the donor-mode
+    single-cell pipeline once per seed (each pseudo-replicate is a sample), and call an intron stable when it is
+    significant in >= --min_stable_seeds seeds (util/sc_pseudoreps.py).
+    """
+    psr = _util_import("sc_pseudoreps")
+    validate_pseudo_args(args, parser)
+    if not args.cell_groups:
+        parser.error("--single_cell requires --cell_groups")
+    if not args.samples:
+        parser.error("--single_cell --replicates pseudo requires --samples (one specimen: sample_id and one of "
+                     "bam_file / read_table / junction_table)")
+    samples = pd.read_csv(args.samples, sep="\t", dtype=str, comment="#", keep_default_na=False)
+    src_cols = [c for c in ("bam_file", "read_table", "junction_table") if c in samples.columns]
+    if len(samples) != 1 or len(src_cols) != 1:
+        parser.error("--replicates pseudo needs --samples with exactly one specimen row and one of "
+                     "bam_file / read_table / junction_table")
+    source_col, source = src_cols[0], samples.iloc[0][src_cols[0]]
+    cg = pd.read_csv(args.cell_groups, sep="\t", dtype=str, keep_default_na=False)
+    if "sample_id" in cg.columns:
+        cg = cg[cg.sample_id.isin(["", samples.iloc[0]["sample_id"]])]
+    labels = cg["cell_group"].values.astype(object)
+    if args.null_split:
+        labels = psr.null_halves(labels, args.null_split, args.null_split_seed)
+    sizes = pd.Series(labels).value_counts()
+    groups = sorted(sizes[sizes >= args.min_cells_per_group].index, key=psr.group_sort_key)
+    if args.null_split:
+        pairs = [(g + ".h1", g + ".h2") for g in args.null_split if g + ".h1" in groups and g + ".h2" in groups]
+    else:
+        try:
+            pairs = psr.parse_contrast_list(args.contrasts_file or args.contrast, groups)
+        except ValueError as exc:
+            parser.error(str(exc))
+        bad = sorted({x for p in pairs for x in p} - set(groups))
+        if bad:
+            parser.error(f"contrast cell group(s) absent or with fewer than --min_cells_per_group cells: {bad}")
+    if not pairs:
+        parser.error("no contrast to test")
+    min_abs = 0.0 if args.min_abs_delta is None else args.min_abs_delta
+    seeds = list(range(args.first_seed, args.first_seed + args.n_seeds))
+    os.makedirs(args.output_dir, exist_ok=True)
+    write_run_info(args)
+    logger.info(f"Pseudo-replicate introns: {len(pairs)} contrast(s); {args.n_pseudoreps} pseudo-replicates x seeds "
+                f"{seeds[0]}..{seeds[-1]}; stable in >= {args.min_stable_seeds} (|delta_PSI| >= {min_abs})")
+
+    def runner(seed_dir, contrast):
+        out = os.path.join(seed_dir, "dsf")
+        res = os.path.join(out, "sc_results.all.tsv")
+        if os.path.exists(res) and not args.force_rerun:
+            return res, 0
+        seed_args = argparse.Namespace(**vars(args))
+        seed_args.samples = os.path.join(seed_dir, "samples.tsv")
+        seed_args.cell_groups = os.path.join(seed_dir, "cell_groups.tsv")
+        seed_args.contrast = contrast
+        seed_args.output_dir = out
+        seed_args.group_col = "group"
+        seed_args.sc_groups = None
+        seed_args.replicates = "donors"
+        try:
+            run_single_cell(seed_args, parser)
+        except (ValueError, RuntimeError) as exc:
+            logger.warning(f"{seed_dir}: {exc}")
+            return res, 1
+        return res, 0 if os.path.exists(res) else 1
+
+    runs = [(a, b, False) for a, b in pairs] + ([(a, b, True) for a, b in pairs] if args.shuffle_control else [])
+    merged_all, summ_all = [], []
+    for a, b, shuffle in runs:
+        cells = {a: cg.barcode.values[labels == a].tolist(), b: cg.barcode.values[labels == b].tolist()}
+        tag = psr.contrast_tag(a, b) + (".shuffled" if shuffle else "")
+        logger.info(f"\n{'#' * 60}\nContrast {a} vs {b}{' (shuffled labels)' if shuffle else ''}\n{'#' * 60}")
+        try:
+            merged, summ = psr.run_contrast(cells, os.path.join(args.output_dir, "contrasts", tag), args.n_pseudoreps,
+                                            seeds, shuffle, source_col, os.path.abspath(source), runner, min_abs,
+                                            args.min_stable_seeds)
+        except RuntimeError as exc:
+            logger.warning(f"contrast {tag}: {exc}; skipped")
+            continue
+        for df in (merged, summ):
+            df.insert(0, "control", "shuffled" if shuffle else ("null_split" if args.null_split else "none"))
+            df.insert(0, "contrast", f"{a}_vs_{b}")
+        merged_all.append(merged)
+        summ_all.append(summ)
+        logger.info(f"{a} vs {b}{' (shuffled)' if shuffle else ''}: {int(merged.stable.sum())} stable introns")
+    if not merged_all:
+        raise SystemExit("no contrast completed")
+    merged = pd.concat(merged_all, ignore_index=True)
+    merged.to_csv(os.path.join(args.output_dir, "stability.all.tsv"), sep="\t", index=False, na_rep="NA")
+    merged[merged.stable].to_csv(os.path.join(args.output_dir, "stability.stable_introns.tsv"), sep="\t", index=False,
+                                 na_rep="NA")
+    pd.concat(summ_all, ignore_index=True).to_csv(os.path.join(args.output_dir, "stability.summary.tsv"), sep="\t",
+                                                  index=False)
+    logger.info(f"Combined stability table: {os.path.join(args.output_dir, 'stability.all.tsv')}")
+
+
+def run_termini(args, parser):
+    """--feature termini: TSS / PolyA site usage from LRAA's per-cell site counts (util/sc_termini.py)."""
+    if args.intx_engine != "betabinom":
+        parser.error("--feature termini supports the betabinom engine only")
+    n_inputs = sum(bool(x) for x in (args.site_counts, args.site_sparse))
+    if n_inputs > 1:
+        parser.error("give only one of --site_counts / --site_sparse")
+    if args.site_sparse and not (args.site_table and args.cell_groups):
+        parser.error("--site_sparse requires --site_table and --cell_groups")
+    if not n_inputs and not args.samples:
+        parser.error("--feature termini requires --site_counts, --site_sparse, or --samples with a site_counts / "
+                     "site_sparse column")
+    if not n_inputs and not args.site_table:
+        parser.error("--feature termini with --samples requires --site_table")
+    kinds = [k.strip() for k in args.site_kinds.split(",") if k.strip()]
+    if not kinds or set(kinds) - {"TSS", "PolyA"}:
+        parser.error("--site_kinds takes TSS, PolyA or TSS,PolyA")
+    if args.min_abs_delta is None:
+        args.min_abs_delta = 0.2
+    if args.replicates == "pseudo":
+        validate_pseudo_args(args, parser)
+        if args.samples and not n_inputs:
+            n = len(pd.read_csv(args.samples, sep="\t", comment="#", dtype=str))
+            if n != 1:
+                parser.error("--replicates pseudo tests cell groups of one specimen: give one input")
+    else:
+        if not args.samples:
+            parser.error("--replicates donors requires --samples (sample_id, the --group_col column, and "
+                         "site_counts / site_sparse per sample)")
+        if args.shuffle_control or args.null_split or args.contrasts_file:
+            parser.error("--shuffle_control, --null_split and --contrasts_file apply to --replicates pseudo")
+        try:
+            parse_contrast(args.contrast)
+        except ValueError as exc:
+            parser.error(str(exc))
+    os.makedirs(args.output_dir, exist_ok=True)
+    write_run_info(args)
+    try:
+        _util_import("sc_termini").run(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Run full differential splicing analysis pipeline",
@@ -1818,7 +1978,7 @@ def main():
     parser.add_argument(
         "--samples",
         type=str,
-        required=True,
+        default=None,
         help=(
             "Sample metadata TSV. Matrix mode expects sample_id and group columns. "
             "BAM mode expects sample_type, replicate_id, and bam_file columns."
@@ -2028,8 +2188,11 @@ def main():
     parser.add_argument(
         "--contrast",
         type=str,
-        required=True,
-        help="Single contrast to test (e.g., 'perturb,control' where log2FC = perturb/control)",
+        default=None,
+        help=(
+            "Single contrast to test (e.g., 'perturb,control' where log2FC = perturb/control); required except "
+            "with --replicates pseudo, where it names cell groups: 'A,B', 'A,B;C,D' or 'all' (default: all pairs)"
+        ),
     )
     
     parser.add_argument(
@@ -2182,18 +2345,95 @@ def main():
     sc.add_argument("--test_novel_only", action="store_true",
                     help="Single-cell mode: test only introns absent from --gtf (annotated introns still count in site depth)")
 
-    
+
+    rep = parser.add_argument_group(
+        "replicate design and feature type (single-cell)",
+        "Donors as replicates or pseudo-replicates with seed stability, for introns or termini (see README, "
+        "'Pseudo-replicates and termini')",
+    )
+    rep.add_argument("--feature", choices=["introns", "termini"], default="introns",
+                     help=(
+                         "Feature tested. introns: splice junctions (needs --single_cell for the single-cell modes). "
+                         "termini: TSS / PolyA site usage from LRAA's per-cell site counts (always single-cell)"
+                     ))
+    rep.add_argument("--replicates", choices=["donors", "pseudo"], default="donors",
+                     help=(
+                         "donors: samples are the replicates, each cell group analysed separately (as --single_cell). "
+                         "pseudo: one specimen; the cells of each side of a cell-group contrast are dealt at random "
+                         "into --n_pseudoreps pseudo-replicates, repeated over --n_seeds seeds"
+                     ))
+    rep.add_argument("--n_pseudoreps", type=int, default=3, help="Pseudo-replicates per side")
+    rep.add_argument("--n_seeds", type=int, default=5, help="Random seeds (splits) per contrast")
+    rep.add_argument("--first_seed", type=int, default=1, help="Seeds are --first_seed .. --first_seed + --n_seeds - 1")
+    rep.add_argument("--min_stable_seeds", type=int, default=4,
+                     help="A feature is stable when significant in at least this many seeds")
+    rep.add_argument("--min_abs_delta", type=float, default=None,
+                     help=(
+                         "A seed's call (pseudo) or a site's call (termini donors) also needs |delta usage / PSI| "
+                         ">= this [default: 0.2 for termini, 0 for introns]"
+                     ))
+    rep.add_argument("--min_cells_per_group", type=int, default=30,
+                     help="Pseudo-replicates: cell groups with fewer cells are not tested")
+    rep.add_argument("--contrasts_file", type=str, default=None,
+                     help="Pseudo-replicates: TSV of cell-group pairs (group1<tab>group2), one contrast per line")
+    rep.add_argument("--shuffle_control", action="store_true",
+                     help=(
+                         "Pseudo-replicates: also test a shuffled-label twin of every contrast (the two sides' cells "
+                         "pooled and dealt back at random keeping the sizes; new permutation per seed)"
+                     ))
+    rep.add_argument("--null_split", type=lambda x: [g for g in x.split(",") if g], default=None,
+                     help=(
+                         "Pseudo-replicates null control (a run of its own): comma-separated cell groups, each halved "
+                         "at random, the halves tested against each other"
+                     ))
+    rep.add_argument("--null_split_seed", type=int, default=11, help="Seed of the --null_split halving")
+    rep.add_argument("--site_counts", type=str, default=None,
+                     help=(
+                         "Termini: prefix of LRAA's combined site counts (PREFIX.site_counts.mtx.gz, .sites.tsv.gz, "
+                         ".barcodes.tsv.gz; site table PREFIX.sites.tsv)"
+                     ))
+    rep.add_argument("--site_sparse", type=str, default=None,
+                     help="Termini: prefix of LRAA's PREFIX.TSS-sparseM/ and PREFIX.PolyA-sparseM/ dirs")
+    rep.add_argument("--site_table", type=str, default=None,
+                     help="Termini: LRAA site table (site_id, kind, gene_key, gene_symbol, competing)")
+    rep.add_argument("--site_kinds", type=str, default="TSS,PolyA", help="Termini: site kinds to test")
+    rep.add_argument("--min_site_count", type=int, default=10, help="Termini: minimum molecules at a site, all cells")
+    rep.add_argument("--min_site_usage", type=float, default=0.1,
+                     help="Termini: a site needs this usage in some cell group (with --min_gene_group_count)")
+    rep.add_argument("--min_gene_group_count", type=int, default=20,
+                     help="Termini: gene molecules needed in that cell group for --min_site_usage to count")
+    rep.add_argument("--min_sites_per_gene", type=int, default=2, help="Termini: tested sites needed per gene")
+
     def option_given(name):
         return any(arg == name or arg.startswith(name + "=") for arg in sys.argv[1:])
 
     intx_engine_was_provided = option_given("--intx_engine")
     args = parser.parse_args()
+    if args.feature == "termini":
+        if not option_given("--intx_engine"):
+            args.intx_engine = "betabinom"
+        return run_termini(args, parser)
+    termini_only = [opt for opt in ("--site_counts", "--site_sparse", "--site_table", "--site_kinds",
+                                    "--min_site_count", "--min_site_usage", "--min_gene_group_count",
+                                    "--min_sites_per_gene") if option_given(opt)]
+    if termini_only:
+        parser.error(f"{', '.join(termini_only)} require --feature termini")
     if args.single_cell:
         # single-cell defaults: beta-binomial engine and label-free UMI filters (bulk defaults unchanged)
         for opt, value in SC_DEFAULTS.items():
             if not option_given("--" + opt):
                 setattr(args, opt, value)
-    
+    if args.single_cell and args.replicates == "pseudo":
+        return run_single_cell_pseudo(args, parser)
+    pseudo_only = [opt for opt in ("--n_pseudoreps", "--n_seeds", "--first_seed", "--min_stable_seeds",
+                                   "--min_abs_delta", "--min_cells_per_group", "--contrasts_file", "--shuffle_control",
+                                   "--null_split", "--null_split_seed") if option_given(opt)]
+    if args.replicates == "pseudo" or pseudo_only:
+        parser.error(f"{', '.join(pseudo_only) or '--replicates pseudo'} require --replicates pseudo with "
+                     "--single_cell or --feature termini")
+    if not args.samples:
+        parser.error("the following arguments are required: --samples")
+
     # Validate mutually exclusive options
     try:
         parse_contrast(args.contrast)
