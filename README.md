@@ -735,6 +735,115 @@ python3 DSF.py --matrix intron_counts.matrix \
     --covariate_cols batch --sva auto
 ```
 
+## Single-cell / single-nucleus mode (`--single_cell`)
+
+`--single_cell` runs DSF on UMI data from barcoded single-cell or single-nucleus
+libraries (for example 10x or Kinnex long reads). Cells are pooled into one
+pseudobulk per sample and cell group, and each cell group is analysed
+separately, with samples (donors) as the replicates. The statistical back end is
+the same matrix pipeline as bulk mode.
+
+### Inputs
+
+`--samples` lists one row per sample. It holds `sample_id`, the contrast column
+(`--group_col`, default `group`), any covariates, and exactly one input column:
+
+| column | input |
+|---|---|
+| `bam_file` | BAM with cell-barcode and UMI tags (`--barcode_tag`, `--umi_tag`; e.g. `CB`/`UB`, or `CB`/`XM` for Kinnex) |
+| `read_table` | per-read TSV(.gz): barcode and UMI columns named like the tags, `chrom`, `start`, `end` (1-based, inclusive), `introns` (`a-b;c-d`, first and last intron base), optional `mapq`, and either `strand` or minimap2 `reverse` + `ts`. Several tables can be joined with `;`; when they carry a `read` column, a read keeps the row of the first table it appears in |
+| `junction_table` | UMI-collapsed per-barcode junction counts: `chrom`, `start`, `end`, `strand`, barcode column, `n_umi` |
+
+`--cell_groups` is a TSV with `sample_id`, `barcode`, `cell_group`. Only listed
+barcodes are used. `--genome_fa` is required for splice motifs.
+
+### Counting and denominators
+
+* One molecule = (sample, barcode, UMI). A junction (N gap >= `--sc_min_intron_length`, default 30) is counted once per molecule. Reads need MAPQ >= `--sc_min_mapq` (default 1).
+* With a transcript strand (`--sc_read_strand minimap2_ts`, the default: alignment orientation, flipped when `ts:A:-`), a canonical intron counts only the molecules whose read strand matches its motif strand.
+* A pseudobulk enters a cell group's analysis only with >= `--min_cells_per_pseudobulk` cells (default 50).
+* The denominator is DSF's local depth, `D = max(S_L, S_R)`. Here `S_L` and `S_R` are the molecule counts of the canonical introns sharing the intron's left or right coordinate on the same strand, the intron included. Introns with fewer than `--min_competitor_count` molecules in total do not add to other introns' site depth.
+* `--sc_retention` (off by default; needs `bam_file` or `read_table` input) adds UMI-aware retained molecules, `D = max(S_L + R_L, S_R + R_R)`. `R` counts the distinct molecules whose aligned block runs from the exon across the splice site into DSF's retained window (10 nt starting 20 nt inside the intron), excluding molecules spliced at that site. It is the molecule-level counterpart of DSF's maximum per-base depth in that window, and it is unstranded.
+* `--require_annotated_end` (with `--gtf`) tests only introns with at least one end at an annotated splice site. Competitors can still be any observed canonical intron.
+
+### Engines, filters and multiple testing
+
+The single-cell defaults differ from the bulk defaults, which stay unchanged. Each of them applies only when the option is not given on the command line:
+
+| option | `--single_cell` default | bulk default |
+|---|---|---|
+| `--intx_engine` | `betabinom` | `DEXSeq` |
+| `--min_intron_count` | 3 | 10 |
+| `--min_intron_samples` | 1 | 2 |
+| `--min_offset_depth` | 1 | 5 |
+| `--min_offset_samples` | 3 | 2 |
+
+All of these filters are label-free. The bulk defaults would drop sparse UMI events, for example a cryptic junction seen as 8 molecules in three donors.
+
+`betabinom` fits a penalised beta-binomial GLM per intron.
+
+* The model is `Y ~ BetaBinomial(D, mu, rho)` with `logit(mu) = b0 + b1 * group`, and one overdispersion shared by the samples.
+* A weak ridge prior `N(0, 10^2)` on the log-odds keeps the fit finite when one group has no junction molecules, and the effect is tested by a likelihood-ratio test.
+* It is two-sided by default; `--bb_alternative greater` tests group1 > group2.
+* `--bb_min_samples` (default 3) sets the minimum number of covered samples per group.
+* Introns with no alternative count anywhere (PSI 1 in every sample) are reported as untestable.
+* It also works in bulk interaction mode.
+
+DEXSeq remains available (`--intx_engine DEXSeq`), but on sparse UMI pseudobulks its p-values are conservative. In that regime its dispersion trend is dominated by introns seen in a few donors. The parametric trend fit fails, so a local fit is substituted, and about 10% of p-values sit at 1. Under donor-label permutation, far fewer than 5% of p-values fell below 0.05, and introns with zero molecules in one group lose most of their power.
+
+Two options restrict and stratify the tests.
+
+* `--test_novel_only` (with `--gtf`) tests only introns absent from the annotation. Annotated introns still count in site depth.
+* `--fdr_strata strata.tsv` (columns `chrom`, `start`, `end`, `stratum`) replaces FDR by Benjamini–Hochberg within a priori strata, applied within each cell group. An example stratum is a published catalog of cryptic junctions; introns not listed form the stratum `other`. The unstratified value is kept as `FDR_unstratified`.
+
+This option works in every mode.
+
+### Example
+
+```bash
+python3 DSF.py --single_cell \
+    --samples samples.tsv --cell_groups cell_groups.tsv \
+    --barcode_tag CB --umi_tag XM \
+    --genome_fa genome.fa --gtf genes.gtf \
+    --output_dir sc_out --contrast FTLD,Healthy \
+    --bb_alternative greater --test_novel_only --require_annotated_end \
+    --fdr_strata catalog_strata.tsv \
+    --min_cells_per_pseudobulk 50 --min_competitor_count 3 --cpu 8
+```
+
+### Within-specimen contrasts (one donor)
+
+With one donor there are no biological replicates. `util/sc_pseudoreplicate_stability.py`
+compares two sets of cells within the specimen (for example two cell types, or two sets
+of clusters): it deals each side's cells at random into pseudo-replicates, runs
+`--single_cell` on them, repeats this over several seeds, and reports an intron as
+stable when it is called under most seeds. `--shuffle` gives the matching null control.
+
+```bash
+util/sc_pseudoreplicate_stability.py \
+    --cell_labels clusters.tsv --barcode_col cell_barcode --label_col cluster \
+    --group1 memCD4=0,5 --group2 naiveCD4=3,7 \
+    --source_col junction_table --source sample.junctions.tsv.gz \
+    --n_pseudoreps 3 --n_seeds 5 --min_stable_seeds 4 --min_abs_dpsi 0.2 \
+    --output_dir out/memCD4_vs_naiveCD4 \
+    -- --genome_fa genome.fa --gtf genes.gtf --barcode_tag CB --umi_tag XM
+```
+
+Pseudo-replicates measure cell-to-cell sampling noise only, so the p-values rank
+introns within this specimen; they are not population-level inference. See
+[docs/SINGLE_CELL_TRANSCRIPTOMICS.md](docs/SINGLE_CELL_TRANSCRIPTOMICS.md).
+
+### Outputs
+
+* `sc_results.all.tsv` and `sc_results.significant_introns.tsv` (all cell groups, with a `cell_group` column).
+* `groups/<cell_group>/`, the usual DSF outputs for each cell group.
+* `workdir/sc_inputs/` holds the build outputs:
+  * `pseudobulk_junctions.tsv.gz`, `pseudobulk_cells.tsv` and, with retention, `pseudobulk_retention.tsv.gz`;
+  * per group, `groups/<cell_group>/` with `intron_counts.matrix`, `denominators.matrix`, `sample_metadata.tsv` and `intron_flags.tsv`;
+  * per group, `site_components.tsv.gz`, which gives `S_L`, `S_R`, `R_L`, `R_R`, `D` and the side the maximum picks, for every intron and sample.
+
+See [docs/SINGLE_CELL_UMI_MODE.md](docs/SINGLE_CELL_UMI_MODE.md) for the definitions and a methods description.
+
 ## Testing
 
 ### Quick Integration Test
@@ -749,6 +858,13 @@ This runs a quick test (~1-2 minutes) using a small dataset (550 introns). It va
 - statistical analysis
 - Shared splice-plus-retained PSI calculation across model denominator modes
 - All expected output files are created
+
+### Single-cell and bulk regression tests
+```bash
+make test-sc                # synthetic UMI fixture: counts, site components, retention, BAM = read table
+make test-sc-stability      # within-specimen pseudo-replicates over seeds: split, stable calls, shuffled null
+make test-bulk-regression   # bulk tests, compared with the pre-single-cell master snapshot (testing/expected_bulk/)
+```
 
 ### Visualization Test
 Run the DEXSeq-like PDF plotting smoke test:

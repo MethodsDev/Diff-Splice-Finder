@@ -39,3 +39,5 @@ testing/mode_refactor_inputs/mode_runs/
 *.swp
 *.swo
 *~
+testing/sc_umi_test_output/
+testing/sc_stability_test_output/

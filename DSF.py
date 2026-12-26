@@ -89,6 +89,47 @@ OFFSET_MODE_SPECS = {
 }
 
 
+# Defaults that --single_cell applies unless the option is given on the command line
+SC_DEFAULTS = {
+    "intx_engine": "betabinom",
+    "min_intron_count": 3,
+    "min_intron_samples": 1,
+    "min_offset_depth": 1,
+    "min_offset_samples": 3,
+}
+
+
+def apply_fdr_strata(intron_results_file, strata_file, fdr_threshold, min_logFC):
+    """Replace FDR by BH within a priori strata (chrom, start, end, stratum); keep FDR_unstratified."""
+    from statsmodels.stats.multitest import multipletests
+    res = pd.read_csv(intron_results_file, sep="\t")
+    st = pd.read_csv(strata_file, sep="\t", dtype={"chrom": str})
+    need = {"chrom", "start", "end", "stratum"}
+    if need - set(st.columns):
+        raise ValueError(f"--fdr_strata needs columns {sorted(need)}")
+    lookup = dict(zip(zip(st.chrom.astype(str), st.start.astype(int), st.end.astype(int)), st.stratum.astype(str)))
+    coords = res["intron_id"].astype(str).str.split("^").str[0]
+    chrom = coords.str.rsplit(":", n=1).str[0]
+    se = coords.str.rsplit(":", n=1).str[1].str.split("-")
+    keys = zip(chrom, se.str[0].astype(int), se.str[1].astype(int))
+    res["fdr_stratum"] = [lookup.get(k, "other") for k in keys]
+    if "FDR_unstratified" not in res.columns:
+        res["FDR_unstratified"] = res["FDR"]
+    fdr = np.full(len(res), np.nan)
+    for name, idx in res.groupby("fdr_stratum").indices.items():
+        p = res["PValue"].values[idx].astype(float)
+        m = ~np.isnan(p)
+        if m.any():
+            q = np.full(len(idx), np.nan)
+            q[m] = multipletests(p[m], method="fdr_bh")[1]
+            fdr[idx] = q
+        logger.info(f"FDR stratum {name}: {int(m.sum())} tested, {int(np.nansum(fdr[idx] < fdr_threshold))} with FDR < {fdr_threshold}")
+    res["FDR"] = fdr
+    res["significant"] = (res["FDR"] < fdr_threshold).fillna(False) & (res["logFC"].abs() >= min_logFC)
+    res.to_csv(intron_results_file, sep="\t", index=False, na_rep="NA")
+    return intron_results_file
+
+
 def file_exists_and_valid(filepath):
     """
     Check if a file exists and is non-empty.
@@ -220,7 +261,9 @@ def normalize_intx_engine(value):
         return "edgeR"
     if normalized == "dexseq":
         return "DEXSeq"
-    raise argparse.ArgumentTypeError("--intx_engine must be 'edgeR' or 'DEXSeq'")
+    if normalized in ("betabinom", "betabinomial", "bb"):
+        return "betabinom"
+    raise argparse.ArgumentTypeError("--intx_engine must be 'edgeR', 'DEXSeq' or 'betabinom'")
 
 
 def get_sample_columns(df):
@@ -1241,12 +1284,76 @@ def run_DEXSeq_interaction(edgeR_inputs, samples_file, output_dir, edgeR_params,
         cmd.extend(["--fdr_threshold", str(edgeR_params["fdr_threshold"])])
     if edgeR_params.get("min_logFC") is not None:
         cmd.extend(["--min_logFC", str(edgeR_params["min_logFC"])])
+    if cpu and int(cpu) > 1:
+        cmd.extend(["--cpu", str(int(cpu))])
 
     run_command(cmd, "Running DEXSeq interaction analysis")
 
     with open(params_file, "wt") as fh:
         json.dump(params_record, fh, indent=2, sort_keys=True)
 
+    return intron_results_file
+
+
+def run_betabinom_interaction(edgeR_inputs, samples_file, output_dir, edgeR_params, force_rerun=False, cpu=1):
+    """
+    Run the beta-binomial interaction engine (util/run_betabinom_interaction.py) on the
+    same focal-count / denominator contract as the DEXSeq and edgeR interaction engines.
+    """
+    util_dir = os.path.join(os.path.dirname(__file__), "util")
+    output_prefix = os.path.join(output_dir, "edgeR_results")
+    intron_results_file = f"{output_prefix}.intron_results.tsv"
+    params_file = f"{output_prefix}.interaction.params.json"
+    contrast = edgeR_params.get("contrast")
+    if not contrast:
+        raise ValueError("--contrast is required")
+    params_record = {
+        "edgeR_params": edgeR_params,
+        "stat_mode": "interaction",
+        "intx_engine": "betabinom",
+    }
+    params_match = False
+    if file_exists_and_valid(params_file):
+        try:
+            with open(params_file, "rt") as fh:
+                params_match = json.load(fh) == params_record
+        except Exception:
+            params_match = False
+    result_current = file_is_current(
+        intron_results_file,
+        [edgeR_inputs["counts"], edgeR_inputs["raw_offsets"], edgeR_inputs["annotations"], samples_file],
+    )
+    if not force_rerun and result_current and params_match:
+        logger.info("=== Running beta-binomial interaction analysis ===")
+        logger.info(f"SKIPPING - Results already exist: {intron_results_file}")
+        return intron_results_file
+
+    logger.info("=== Running beta-binomial interaction analysis ===")
+    cmd = [
+        sys.executable,
+        os.path.join(util_dir, "run_betabinom_interaction.py"),
+        "--counts", edgeR_inputs["counts"],
+        "--denominators", edgeR_inputs["raw_offsets"],
+        "--annotations", edgeR_inputs["annotations"],
+        "--samples", samples_file,
+        "--output", output_prefix,
+        "--group_col", edgeR_params["group_col"],
+        "--contrast", contrast,
+        "--alternative", edgeR_params.get("bb_alternative") or "two-sided",
+        "--min_samples_per_group", str(edgeR_params.get("bb_min_samples") or 3),
+        "--cpu", str(max(1, int(cpu or 1))),
+    ]
+    if edgeR_params.get("batch_col"):
+        cmd.extend(["--batch_col", edgeR_params["batch_col"]])
+    if edgeR_params.get("covariate_cols"):
+        cmd.extend(["--covariate_cols", edgeR_params["covariate_cols"]])
+    if edgeR_params.get("fdr_threshold") is not None:
+        cmd.extend(["--fdr_threshold", str(edgeR_params["fdr_threshold"])])
+    if edgeR_params.get("min_logFC") is not None:
+        cmd.extend(["--min_logFC", str(edgeR_params["min_logFC"])])
+    run_command(cmd, "Running beta-binomial interaction analysis")
+    with open(params_file, "wt") as fh:
+        json.dump(params_record, fh, indent=2, sort_keys=True)
     return intron_results_file
 
 
@@ -1382,6 +1489,309 @@ def cleanup_legacy_top_level_outputs(output_dir):
         if os.path.exists(path):
             os.remove(path)
             logger.info(f"Removed legacy top-level output: {path}")
+
+def run_matrix_pipeline(args, matrix_file, samples_file, offset_matrix_file, output_dir,
+                        input_mode_label="matrix", count_unit_label="read"):
+    """
+    Filter, test and annotate one count / denominator matrix pair (the shared back end of
+    matrix, BAM-manifest and single-cell modes). Writes <output_dir>/edgeR_results.*.tsv and
+    <output_dir>/workdir/.
+    """
+    workdir = os.path.join(output_dir, "workdir")
+    os.makedirs(workdir, exist_ok=True)
+
+    # Resolve the shared SPR PSI denominator and the mode-specific model denominator.
+    mode_spec = OFFSET_MODE_SPECS[args.offset_mode]
+    count_file = matrix_file
+    psi_denominator_file = offset_matrix_file
+    model_denominator_label = mode_spec["model_denominator_label"]
+    psi_denominator_label = mode_spec["psi_denominator_label"]
+    logger.info("=== Differential Splicing Analysis Pipeline ===")
+    logger.info(f"Input mode: {input_mode_label}")
+    logger.info(f"Input matrix: {matrix_file}")
+    logger.info(f"Sample metadata: {samples_file}")
+    if offset_matrix_file:
+        logger.info(f"Offset denominator matrix: {offset_matrix_file}")
+    if args.intron_annotations:
+        logger.info(f"Intron annotations: {args.intron_annotations}")
+    logger.info(f"Offset mode: {args.offset_mode}")
+    logger.info(f"Statistical model denominator: {model_denominator_label}")
+    logger.info(f"PSI/filtering denominator: {psi_denominator_label}")
+    logger.info(f"Statistical mode: {args.stat_mode}")
+    if args.stat_mode == "interaction":
+        logger.info(f"Interaction engine: {args.intx_engine}")
+    logger.info(f"Output directory: {output_dir}")
+    logger.info(f"Work directory (intermediates): {workdir}")
+    logger.info("Analysis mode: Intron-level with selected depth offsets")
+    if input_mode_label == "BAM manifest":
+        logger.info(f"Site-depth strand mode: {args.site_depth_strand_mode}")
+    
+    if args.min_delta_psi:
+        logger.info(f"Pre-test PSI filtering: |delta_PSI| >= {args.min_delta_psi}")
+    else:
+        logger.info("Pre-test PSI filtering: disabled")
+    
+    if args.force_rerun:
+        logger.info("Force rerun enabled - will regenerate all outputs")
+    else:
+        logger.info("Resume mode enabled - will skip completed steps")
+    
+    # Prepare parameter dicts
+    filter_params = {
+        "min_intron_count": args.min_intron_count,
+        "min_intron_samples": args.min_intron_samples,
+        "min_offset_depth": args.min_offset_depth,
+        "min_offset_samples": args.min_offset_samples,
+        "min_delta_psi": args.min_delta_psi,
+        "keep_noncanonical": args.keep_noncanonical,
+        "min_other_fraction": args.min_other_fraction,
+        "min_other_depth": args.min_other_depth,
+        "min_other_samples": args.min_other_samples,
+        "min_other_total": args.min_other_total,
+        "testable_filter": args.testable_filter,
+        "tarone_alpha": args.tarone_alpha,
+    }
+    
+    edgeR_params = {
+        "group_col": args.group_col,
+        "batch_col": args.batch_col,
+        "covariate_cols": args.covariate_cols,
+        "sva": args.sva,
+        "sva_max_cor": args.sva_max_cor,
+        "contrast": args.contrast,
+        "fdr_threshold": args.fdr_threshold,
+        "min_logFC": args.min_logFC,
+    }
+    if args.stat_mode == "interaction" and args.intx_engine == "betabinom":
+        edgeR_params["bb_alternative"] = args.bb_alternative
+        edgeR_params["bb_min_samples"] = args.bb_min_samples
+    
+    # Step 1: Filter with SPR PSI and prepare mode-specific model inputs.
+    logger.info(f"\n{'='*60}")
+    logger.info("Preparing model inputs")
+    logger.info(f"{'='*60}\n")
+    
+    prepared_files = prepare_site_depth_edgeR_inputs(
+        count_file,
+        psi_denominator_file,
+        samples_file=samples_file,
+        output_dir=workdir,
+        filter_params=filter_params,
+        edgeR_params=edgeR_params,
+        gtf_file=args.gtf,
+        intron_annotations_file=args.intron_annotations,
+        force_rerun=args.force_rerun,
+        offset_mode_label=args.offset_mode,
+        model_denominator_label=model_denominator_label,
+        psi_denominator_label=psi_denominator_label,
+        count_unit_label=count_unit_label,
+        stat_mode_label=args.stat_mode,
+    )
+    edgeR_inputs = {
+        "counts": prepared_files["counts"],
+        "offsets": prepared_files["offsets"],
+        "raw_offsets": prepared_files["raw_offsets"],
+        "annotations": prepared_files["annotations"],
+    }
+    
+    # Step 2: Run statistical analysis
+    logger.info(f"\n{'='*60}")
+    logger.info("Running statistical analysis")
+    logger.info(f"{'='*60}\n")
+
+    if args.stat_mode == "interaction" and args.intx_engine == "betabinom":
+        intron_results = run_betabinom_interaction(
+            edgeR_inputs, samples_file, workdir, edgeR_params,
+            force_rerun=args.force_rerun,
+            cpu=args.cpu,
+        )
+    elif args.stat_mode == "interaction" and args.intx_engine == "DEXSeq":
+        intron_results = run_DEXSeq_interaction(
+            edgeR_inputs, samples_file, workdir, edgeR_params,
+            force_rerun=args.force_rerun,
+            cpu=args.cpu,
+        )
+    elif args.stat_mode == "interaction":
+        intron_results = run_edgeR_interaction(
+            edgeR_inputs, samples_file, workdir, edgeR_params,
+            force_rerun=args.force_rerun,
+            cpu=args.cpu,
+        )
+    else:
+        intron_results = run_edgeR(
+            edgeR_inputs, samples_file, workdir, edgeR_params,
+            force_rerun=args.force_rerun,
+            cpu=args.cpu
+        )
+
+    if getattr(args, "fdr_strata", None):
+        logger.info(f"Applying stratified BH from {args.fdr_strata}")
+        apply_fdr_strata(intron_results, args.fdr_strata, args.fdr_threshold, args.min_logFC)
+
+    # Step 3: Add precomputed PSI values to results.
+    logger.info(f"\n{'='*60}")
+    logger.info("Adding PSI to results")
+    logger.info(f"{'='*60}\n")
+    
+    intron_results_with_psi, significant_results = add_psi_and_filter(
+        intron_results, prepared_files["psi"], workdir,  # Keep intermediates in workdir and promote final outputs
+        min_delta_psi=args.min_delta_psi,
+        force_rerun=args.force_rerun,
+        fdr_threshold=args.fdr_threshold,
+        min_logFC=args.min_logFC,
+    )
+
+    cleanup_legacy_top_level_outputs(output_dir)
+    
+    logger.info("\n" + "="*60)
+    logger.info("PIPELINE COMPLETE!")
+    logger.info("="*60)
+    logger.info(f"\nFinal results saved to: {output_dir}")
+    logger.info(f"Intermediate files saved to: {workdir}")
+    
+    # Print summary of key output files
+    logger.info("\nFinal output files:")
+    if file_exists_and_valid(f"{output_dir}/edgeR_results.all.tsv"):
+        logger.info(f"  - All intron results with PSI: {output_dir}/edgeR_results.all.tsv")
+    sig_file = f"{output_dir}/edgeR_results.significant_introns.tsv"
+    if file_exists_and_valid(sig_file):
+        logger.info(f"  - Significant introns: {sig_file}")
+    
+    logger.info(f"\nIntermediate files (in workdir/):")
+    logger.info(f"  - Filtered introns: {workdir}/introns_filtered.tsv")
+    logger.info(f"  - Filtered raw denominator offsets: {workdir}/site_depth_offsets.filtered.tsv")
+    logger.info(f"  - Raw model results: {workdir}/edgeR_results.intron_results.tsv")
+    logger.info(f"  - PSI values: {workdir}/psi.psi_values.tsv")
+    diagnostics_pdf = f"{workdir}/edgeR_results.diagnostics.pdf"
+    if file_exists_and_valid(diagnostics_pdf):
+        logger.info(f"  - Diagnostics plots: {diagnostics_pdf}")
+    return intron_results_with_psi
+
+
+def write_run_info(args):
+    """Record which code produced this output directory (<output_dir>/dsf_run_info.json)."""
+    git_commit = get_git_commit()
+    logger.info(f"Diff-Splice-Finder {VERSION}" + (f" (commit {git_commit})" if git_commit else ""))
+    run_info_file = os.path.join(args.output_dir, "dsf_run_info.json")
+    with open(run_info_file, "wt") as run_info_fh:
+        json.dump(
+            {
+                "dsf_version": VERSION,
+                "git_commit": git_commit,
+                "command_line": " ".join(shlex.quote(a) for a in sys.argv),
+                "arguments": vars(args),
+            },
+            run_info_fh, indent=2, sort_keys=True, default=str,
+        )
+
+
+def run_single_cell(args, parser):
+    """
+    Single-cell / single-nucleus mode: build per-cell-group molecule matrices
+    (util/sc_build_matrices.py), then run the shared matrix back end once per cell group.
+    """
+    if args.matrix or args.offset_matrix:
+        parser.error("--single_cell builds its own matrices; do not give --matrix / --offset_matrix")
+    if not args.cell_groups:
+        parser.error("--single_cell requires --cell_groups")
+    if not args.genome_fa:
+        parser.error("--single_cell requires --genome_fa (splice motifs)")
+    if (args.require_annotated_end or args.test_novel_only) and not args.gtf:
+        parser.error("--require_annotated_end and --test_novel_only require --gtf")
+    logger.info(
+        f"Single-cell settings: engine {args.intx_engine}"
+        + (f" ({args.bb_alternative})" if args.intx_engine == "betabinom" else "")
+        + f"; filters total >= {args.min_intron_count}, nonzero samples >= {args.min_intron_samples}, "
+        f"D >= {args.min_offset_depth} in >= {args.min_offset_samples} samples"
+    )
+    if args.offset_mode != "splice_plus_retained" or args.stat_mode != "interaction":
+        parser.error("--single_cell supports --offset_mode splice_plus_retained with --stat_mode interaction")
+    if args.keep_noncanonical:
+        parser.error("Noncanonical introns are not supported; omit --keep_noncanonical")
+    parse_contrast(args.contrast)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+    write_run_info(args)
+    sc_dir = os.path.join(args.output_dir, "workdir", "sc_inputs")
+    util_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "util")
+    cmd = [
+        sys.executable, os.path.join(util_dir, "sc_build_matrices.py"),
+        "--samples", args.samples,
+        "--cell_groups", args.cell_groups,
+        "--genome_fa", args.genome_fa,
+        "--output_dir", sc_dir,
+        "--barcode_tag", args.barcode_tag,
+        "--umi_tag", args.umi_tag,
+        "--read_strand", args.sc_read_strand,
+        "--min_mapq", str(args.sc_min_mapq),
+        "--min_intron_length", str(args.sc_min_intron_length),
+        "--min_cells", str(args.min_cells_per_pseudobulk),
+        "--min_competitor_count", str(args.min_competitor_count),
+        "--min_total_count", str(max(1, args.min_intron_count)),
+        "--cpu", str(max(1, args.cpu)),
+    ]
+    if args.gtf:
+        cmd += ["--gtf", args.gtf]
+    if args.sc_groups:
+        cmd += ["--groups", args.sc_groups]
+    if args.sc_retention:
+        cmd += ["--retention"]
+    if args.require_annotated_end:
+        cmd += ["--require_annotated_end"]
+    if args.test_novel_only:
+        cmd += ["--novel_only"]
+    groups_file = os.path.join(sc_dir, "groups.tsv")
+    params_file = os.path.join(sc_dir, "build_cmd.json")
+    same_cmd = False
+    if file_exists_and_valid(params_file):
+        with open(params_file) as fh:
+            same_cmd = json.load(fh) == cmd
+    if args.force_rerun or not (same_cmd and file_is_current(groups_file, [args.samples, args.cell_groups])):
+        run_command(cmd, "Building single-cell pseudobulk matrices")
+        with open(params_file, "wt") as fh:
+            json.dump(cmd, fh, indent=2)
+    else:
+        logger.info(f"SKIPPING - single-cell matrices already built: {groups_file}")
+
+    groups = pd.read_csv(groups_file, sep="\t", dtype=str)
+    group1, group2 = parse_contrast(args.contrast)
+    all_rows, sig_rows = [], []
+    for _, g in groups.iterrows():
+        samples_file = os.path.join(g["dir"], "sample_metadata.tsv")
+        meta = pd.read_csv(samples_file, sep="\t", dtype=str)
+        present = set(meta[args.group_col])
+        if not {group1, group2} <= present:
+            logger.warning(f"cell group {g['cell_group']}: contrast groups missing among included samples; skipped")
+            continue
+        out = os.path.join(args.output_dir, "groups", os.path.basename(g["dir"]))
+        logger.info(f"\n{'#' * 60}\nCell group {g['cell_group']}: {g['n_samples']} samples\n{'#' * 60}")
+        try:
+            run_matrix_pipeline(
+                args,
+                os.path.join(g["dir"], "intron_counts.matrix"),
+                samples_file,
+                os.path.join(g["dir"], "denominators.matrix"),
+                out,
+                input_mode_label="single-cell pseudobulk",
+                count_unit_label="molecule",
+            )
+        except (ValueError, RuntimeError) as exc:
+            # one cell group failing (e.g. DEXSeq size factors when every intron has a zero) must not lose the others
+            logger.warning(f"cell group {g['cell_group']}: {exc}; skipped")
+            continue
+        all_file = os.path.join(out, "edgeR_results.all.tsv")
+        if file_exists_and_valid(all_file):
+            df = pd.read_csv(all_file, sep="\t")
+            df.insert(0, "cell_group", g["cell_group"])
+            all_rows.append(df)
+            if "significant" in df.columns:
+                sig_rows.append(df[df["significant"].astype(str).str.upper().eq("TRUE")])
+    if all_rows:
+        pd.concat(all_rows).to_csv(os.path.join(args.output_dir, "sc_results.all.tsv"), sep="\t", index=False, na_rep="NA")
+        pd.concat(sig_rows).to_csv(os.path.join(args.output_dir, "sc_results.significant_introns.tsv"), sep="\t",
+                                   index=False, na_rep="NA")
+        logger.info(f"Combined results: {os.path.join(args.output_dir, 'sc_results.all.tsv')}")
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -1699,17 +2109,105 @@ def main():
         ),
     )
 
-    intx_engine_was_provided = any(
-        arg == "--intx_engine" or arg.startswith("--intx_engine=")
-        for arg in sys.argv[1:]
+    parser.add_argument(
+        "--fdr_strata",
+        type=str,
+        default=None,
+        help=(
+            "Optional TSV (chrom, start, end, stratum; start/end = first/last intron base) defining a priori strata. "
+            "FDR is then Benjamini-Hochberg within each stratum (introns not listed form the stratum 'other'); "
+            "the unstratified FDR is kept as FDR_unstratified. Off by default"
+        ),
     )
+
+    parser.add_argument(
+        "--bb_alternative",
+        choices=["two-sided", "greater", "less"],
+        default="two-sided",
+        help="betabinom engine: alternative hypothesis for group1 vs group2 usage (greater = group1 higher)",
+    )
+
+    parser.add_argument(
+        "--bb_min_samples",
+        type=int,
+        default=3,
+        help="betabinom engine: minimum samples with denominator > 0 in each group for a test",
+    )
+
+    sc = parser.add_argument_group(
+        "single-cell mode",
+        "UMI-collapsed pseudobulk per cell group (see README, 'Single-cell / single-nucleus mode')",
+    )
+    sc.add_argument(
+        "--single_cell",
+        action="store_true",
+        help=(
+            "Single-cell mode: --samples lists sample_id, the contrast column and one input per sample "
+            "(bam_file, read_table or junction_table); --cell_groups maps barcodes to cell groups. "
+            "Molecules are collapsed by (sample, barcode, UMI, intron), pseudobulked per sample x cell group, "
+            "and each cell group is analysed separately with samples (donors) as replicates."
+        ),
+    )
+    sc.add_argument("--cell_groups", type=str, default=None,
+                    help="Single-cell mode: TSV with sample_id, barcode, cell_group")
+    sc.add_argument("--barcode_tag", type=str, default="CB",
+                    help="Single-cell mode: cell-barcode BAM tag (also the barcode column name of read / junction tables)")
+    sc.add_argument("--umi_tag", type=str, default="UB",
+                    help="Single-cell mode: UMI BAM tag (also the UMI column name of read tables), e.g. UB or XM")
+    sc.add_argument("--sc_read_strand", choices=["minimap2_ts", "alignment", "unstranded"], default="minimap2_ts",
+                    help=(
+                        "Single-cell mode: transcript strand of a read. minimap2_ts: alignment orientation flipped "
+                        "when ts:A:- (reads without ts are unstranded and do not count toward junctions); "
+                        "a 'strand' column in read / junction tables is used as given"
+                    ))
+    sc.add_argument("--sc_min_mapq", type=int, default=1, help="Single-cell mode: minimum read MAPQ")
+    sc.add_argument("--sc_min_intron_length", type=int, default=30,
+                    help="Single-cell mode: minimum N-gap length counted as an intron")
+    sc.add_argument("--min_cells_per_pseudobulk", type=int, default=50,
+                    help="Single-cell mode: a (sample, cell group) pseudobulk enters that group's analysis only with at least this many cells")
+    sc.add_argument("--min_competitor_count", type=int, default=1,
+                    help=(
+                        "Single-cell mode: a canonical intron contributes to other introns' splice-site depth only with "
+                        "at least this many molecules over all samples and groups (noise floor for competitors)"
+                    ))
+    sc.add_argument("--sc_groups", type=str, default=None,
+                    help="Single-cell mode: comma-separated cell groups to analyse (default: all)")
+    sc.add_argument("--sc_retention", action="store_true",
+                    help=(
+                        "Single-cell mode: add UMI-aware retained molecules (reads running from the exon across the site "
+                        "into the retained window) to each site depth. Off by default; needs read-level input"
+                    ))
+    sc.add_argument("--require_annotated_end", action="store_true",
+                    help="Single-cell mode: test only introns with at least one end at a --gtf splice site")
+    sc.add_argument("--test_novel_only", action="store_true",
+                    help="Single-cell mode: test only introns absent from --gtf (annotated introns still count in site depth)")
+
+    
+    def option_given(name):
+        return any(arg == name or arg.startswith(name + "=") for arg in sys.argv[1:])
+
+    intx_engine_was_provided = option_given("--intx_engine")
     args = parser.parse_args()
+    if args.single_cell:
+        # single-cell defaults: beta-binomial engine and label-free UMI filters (bulk defaults unchanged)
+        for opt, value in SC_DEFAULTS.items():
+            if not option_given("--" + opt):
+                setattr(args, opt, value)
     
     # Validate mutually exclusive options
     try:
         parse_contrast(args.contrast)
     except ValueError as exc:
         parser.error(str(exc))
+
+    if args.single_cell:
+        return run_single_cell(args, parser)
+    sc_only = [opt for opt, val in (("--cell_groups", args.cell_groups), ("--sc_retention", args.sc_retention),
+                                    ("--require_annotated_end", args.require_annotated_end),
+                                    ("--test_novel_only", args.test_novel_only),
+                                    ("--sc_groups", args.sc_groups)) if val]
+    if sc_only:
+        parser.error(f"{', '.join(sc_only)} require --single_cell")
 
     bam_input_mode = args.matrix is None
     if not args.matrix and not args.genome_fa:
@@ -1723,8 +2221,10 @@ def main():
         parser.error("Matrix mode requires --offset_matrix")
     if OFFSET_MODE_SPECS[args.offset_mode].get("requires_gtf") and not args.gtf:
         parser.error(f"--offset_mode {args.offset_mode} requires --gtf for gene assignment")
-    if (args.covariate_cols or args.sva) and not (args.stat_mode == "interaction" and args.intx_engine == "DEXSeq"):
-        parser.error("--covariate_cols and --sva require --stat_mode interaction --intx_engine DEXSeq")
+    if args.sva and not (args.stat_mode == "interaction" and args.intx_engine == "DEXSeq"):
+        parser.error("--sva requires --stat_mode interaction --intx_engine DEXSeq")
+    if args.covariate_cols and not (args.stat_mode == "interaction" and args.intx_engine in ("DEXSeq", "betabinom")):
+        parser.error("--covariate_cols requires --stat_mode interaction --intx_engine DEXSeq or betabinom")
     if args.stat_mode != "interaction" and intx_engine_was_provided:
         parser.error("--intx_engine applies only with --stat_mode interaction")
     if not 0 < args.min_other_fraction <= 1:
@@ -1737,20 +2237,7 @@ def main():
     workdir = os.path.join(args.output_dir, "workdir")
     os.makedirs(workdir, exist_ok=True)
 
-    # Record which code produced this output directory.
-    git_commit = get_git_commit()
-    logger.info(f"Diff-Splice-Finder {VERSION}" + (f" (commit {git_commit})" if git_commit else ""))
-    run_info_file = os.path.join(args.output_dir, "dsf_run_info.json")
-    with open(run_info_file, "wt") as run_info_fh:
-        json.dump(
-            {
-                "dsf_version": VERSION,
-                "git_commit": git_commit,
-                "command_line": " ".join(shlex.quote(a) for a in sys.argv),
-                "arguments": vars(args),
-            },
-            run_info_fh, indent=2, sort_keys=True, default=str,
-        )
+    write_run_info(args)
 
     matrix_file = args.matrix
     samples_file = args.samples
@@ -1780,158 +2267,10 @@ def main():
             f"{offset_matrix_file}. If resuming an older BAM-mode run, rerun with --force_rerun."
         )
     
-    # Resolve the shared SPR PSI denominator and the mode-specific model denominator.
-    mode_spec = OFFSET_MODE_SPECS[args.offset_mode]
-    count_file = matrix_file
-    psi_denominator_file = offset_matrix_file
-    model_denominator_label = mode_spec["model_denominator_label"]
-    psi_denominator_label = mode_spec["psi_denominator_label"]
-    logger.info("=== Differential Splicing Analysis Pipeline ===")
-    logger.info(f"Input mode: {'BAM manifest' if bam_input_mode else 'matrix'}")
-    logger.info(f"Input matrix: {matrix_file}")
-    logger.info(f"Sample metadata: {samples_file}")
-    if offset_matrix_file:
-        logger.info(f"Offset denominator matrix: {offset_matrix_file}")
-    if args.intron_annotations:
-        logger.info(f"Intron annotations: {args.intron_annotations}")
-    logger.info(f"Offset mode: {args.offset_mode}")
-    logger.info(f"Statistical model denominator: {model_denominator_label}")
-    logger.info(f"PSI/filtering denominator: {psi_denominator_label}")
-    logger.info(f"Statistical mode: {args.stat_mode}")
-    if args.stat_mode == "interaction":
-        logger.info(f"Interaction engine: {args.intx_engine}")
-    logger.info(f"Output directory: {args.output_dir}")
-    logger.info(f"Work directory (intermediates): {workdir}")
-    logger.info("Analysis mode: Intron-level with selected depth offsets")
-    if bam_input_mode:
-        logger.info(f"Site-depth strand mode: {args.site_depth_strand_mode}")
-    
-    if args.min_delta_psi:
-        logger.info(f"Pre-test PSI filtering: |delta_PSI| >= {args.min_delta_psi}")
-    else:
-        logger.info("Pre-test PSI filtering: disabled")
-    
-    if args.force_rerun:
-        logger.info("Force rerun enabled - will regenerate all outputs")
-    else:
-        logger.info("Resume mode enabled - will skip completed steps")
-    
-    # Prepare parameter dicts
-    filter_params = {
-        "min_intron_count": args.min_intron_count,
-        "min_intron_samples": args.min_intron_samples,
-        "min_offset_depth": args.min_offset_depth,
-        "min_offset_samples": args.min_offset_samples,
-        "min_delta_psi": args.min_delta_psi,
-        "keep_noncanonical": args.keep_noncanonical,
-        "min_other_fraction": args.min_other_fraction,
-        "min_other_depth": args.min_other_depth,
-        "min_other_samples": args.min_other_samples,
-        "min_other_total": args.min_other_total,
-        "testable_filter": args.testable_filter,
-        "tarone_alpha": args.tarone_alpha,
-    }
-    
-    edgeR_params = {
-        "group_col": args.group_col,
-        "batch_col": args.batch_col,
-        "covariate_cols": args.covariate_cols,
-        "sva": args.sva,
-        "sva_max_cor": args.sva_max_cor,
-        "contrast": args.contrast,
-        "fdr_threshold": args.fdr_threshold,
-        "min_logFC": args.min_logFC,
-    }
-    
-    # Step 1: Filter with SPR PSI and prepare mode-specific model inputs.
-    logger.info(f"\n{'='*60}")
-    logger.info("Preparing model inputs")
-    logger.info(f"{'='*60}\n")
-    
-    prepared_files = prepare_site_depth_edgeR_inputs(
-        count_file,
-        psi_denominator_file,
-        samples_file=samples_file,
-        output_dir=workdir,
-        filter_params=filter_params,
-        edgeR_params=edgeR_params,
-        gtf_file=args.gtf,
-        intron_annotations_file=args.intron_annotations,
-        force_rerun=args.force_rerun,
-        offset_mode_label=args.offset_mode,
-        model_denominator_label=model_denominator_label,
-        psi_denominator_label=psi_denominator_label,
-        count_unit_label="read",
-        stat_mode_label=args.stat_mode,
+    run_matrix_pipeline(
+        args, matrix_file, samples_file, offset_matrix_file, args.output_dir,
+        input_mode_label='BAM manifest' if bam_input_mode else 'matrix',
     )
-    edgeR_inputs = {
-        "counts": prepared_files["counts"],
-        "offsets": prepared_files["offsets"],
-        "raw_offsets": prepared_files["raw_offsets"],
-        "annotations": prepared_files["annotations"],
-    }
-    
-    # Step 2: Run statistical analysis
-    logger.info(f"\n{'='*60}")
-    logger.info("Running statistical analysis")
-    logger.info(f"{'='*60}\n")
-
-    if args.stat_mode == "interaction" and args.intx_engine == "DEXSeq":
-        intron_results = run_DEXSeq_interaction(
-            edgeR_inputs, samples_file, workdir, edgeR_params,
-            force_rerun=args.force_rerun,
-            cpu=args.cpu,
-        )
-    elif args.stat_mode == "interaction":
-        intron_results = run_edgeR_interaction(
-            edgeR_inputs, samples_file, workdir, edgeR_params,
-            force_rerun=args.force_rerun,
-            cpu=args.cpu,
-        )
-    else:
-        intron_results = run_edgeR(
-            edgeR_inputs, samples_file, workdir, edgeR_params,
-            force_rerun=args.force_rerun,
-            cpu=args.cpu
-        )
-
-    # Step 3: Add precomputed PSI values to results.
-    logger.info(f"\n{'='*60}")
-    logger.info("Adding PSI to results")
-    logger.info(f"{'='*60}\n")
-    
-    intron_results_with_psi, significant_results = add_psi_and_filter(
-        intron_results, prepared_files["psi"], workdir,  # Keep intermediates in workdir and promote final outputs
-        min_delta_psi=args.min_delta_psi,
-        force_rerun=args.force_rerun,
-        fdr_threshold=args.fdr_threshold,
-        min_logFC=args.min_logFC,
-    )
-
-    cleanup_legacy_top_level_outputs(args.output_dir)
-    
-    logger.info("\n" + "="*60)
-    logger.info("PIPELINE COMPLETE!")
-    logger.info("="*60)
-    logger.info(f"\nFinal results saved to: {args.output_dir}")
-    logger.info(f"Intermediate files saved to: {workdir}")
-    
-    # Print summary of key output files
-    logger.info("\nFinal output files:")
-    if file_exists_and_valid(f"{args.output_dir}/edgeR_results.all.tsv"):
-        logger.info(f"  - All intron results with PSI: {args.output_dir}/edgeR_results.all.tsv")
-    sig_file = f"{args.output_dir}/edgeR_results.significant_introns.tsv"
-    if file_exists_and_valid(sig_file):
-        logger.info(f"  - Significant introns: {sig_file}")
-    
-    logger.info(f"\nIntermediate files (in workdir/):")
-    logger.info(f"  - Filtered introns: {workdir}/introns_filtered.tsv")
-    logger.info(f"  - Filtered raw denominator offsets: {workdir}/site_depth_offsets.filtered.tsv")
-    logger.info(f"  - Raw model results: {workdir}/edgeR_results.intron_results.tsv")
-    logger.info(f"  - PSI values: {workdir}/psi.psi_values.tsv")
-    diagnostics_pdf = f"{workdir}/edgeR_results.diagnostics.pdf"
-    if file_exists_and_valid(diagnostics_pdf):
-        logger.info(f"  - Diagnostics plots: {diagnostics_pdf}")
 
 
 if __name__ == "__main__":
