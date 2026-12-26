@@ -2429,8 +2429,9 @@ def main():
                                    "--min_abs_delta", "--min_cells_per_group", "--contrasts_file", "--shuffle_control",
                                    "--null_split", "--null_split_seed") if option_given(opt)]
     if args.replicates == "pseudo" or pseudo_only:
-        parser.error(f"{', '.join(pseudo_only) or '--replicates pseudo'} require --replicates pseudo with "
-                     "--single_cell or --feature termini")
+        if pseudo_only:
+            parser.error(f"{', '.join(pseudo_only)} require --replicates pseudo with --single_cell or --feature termini")
+        parser.error("--replicates pseudo requires --single_cell or --feature termini")
     if not args.samples:
         parser.error("the following arguments are required: --samples")
 
