@@ -49,20 +49,18 @@ Outputs in --output_dir:
 
 import argparse
 import os
-import random
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 
-import numpy as np
 import pandas as pd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+# the split, merge and per-contrast seed loop are shared with DSF.py --single_cell --replicates pseudo
+from sc_pseudoreps import ANNOT, merge, run_contrast, split_cells, write_split  # noqa: E402,F401
+
 DSF = os.path.join(os.path.dirname(HERE), "DSF.py")
 SOURCE_COLUMNS = ("bam_file", "read_table", "junction_table")
-# annotation columns carried over from the first seed that tested the intron
-ANNOT = ["chr", "start", "end", "strand", "donor", "acceptor", "splice_pair", "splice_flag",
-         "gene_name", "intron_status", "overlapping_genes"]
 
 
 def parse_group(text):
@@ -85,40 +83,6 @@ def read_labels(path, barcode_col, label_col):
     return df.rename(columns={barcode_col: "barcode", label_col: "label"})
 
 
-def split_cells(cells, n_reps, seed, shuffle):
-    """{side: [barcodes]} -> {(side, rep): [barcodes]}; deterministic for a given seed."""
-    rng = random.Random(seed)
-    sides = list(cells)
-    if shuffle:
-        pooled = sorted(b for s in sides for b in cells[s])
-        rng.shuffle(pooled)
-        sizes = [len(cells[s]) for s in sides]
-        cells, start = {}, 0
-        for s, n in zip(sides, sizes):
-            cells[s] = pooled[start:start + n]
-            start += n
-    out = {}
-    for s in sides:
-        bcs = sorted(cells[s])
-        rng.shuffle(bcs)
-        for r in range(n_reps):
-            out[(s, r + 1)] = bcs[r::n_reps]
-    return out
-
-
-def write_split(seed_dir, split, source_col, source):
-    os.makedirs(seed_dir, exist_ok=True)
-    with open(os.path.join(seed_dir, "samples.tsv"), "w") as s, \
-            open(os.path.join(seed_dir, "cell_groups.tsv"), "w") as g:
-        s.write(f"sample_id\tgroup\t{source_col}\n")
-        g.write("sample_id\tbarcode\tcell_group\n")
-        for (side, rep), bcs in split.items():
-            sid = f"{side}_r{rep}"
-            s.write(f"{sid}\t{side}\t{source}\n")
-            for b in bcs:
-                g.write(f"{sid}\t{b}\tall\n")
-
-
 def run_seed(seed_dir, contrast, dsf_args, dsf_py):
     out = os.path.join(seed_dir, "dsf")
     os.makedirs(out, exist_ok=True)
@@ -131,36 +95,6 @@ def run_seed(seed_dir, contrast, dsf_args, dsf_py):
     with open(os.path.join(seed_dir, "dsf.log"), "w") as log:
         rc = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT)
     return res, rc
-
-
-def merge(results, min_abs_dpsi, min_stable):
-    """results: {seed: DataFrame of sc_results.all.tsv} -> (merged table, per-seed summary rows)."""
-    key = ["cell_group", "intron_id"]
-    merged, summary, annot = None, [], []
-    for seed, df in sorted(results.items()):
-        sig = df["significant"].astype(str).str.lower().eq("true")
-        if min_abs_dpsi > 0 and "delta_PSI" in df.columns:
-            sig &= df["delta_PSI"].abs() >= min_abs_dpsi
-        part = df[key].copy()
-        part[f"PValue_s{seed}"] = df["PValue"].values
-        part[f"FDR_s{seed}"] = df["FDR"].values
-        part[f"delta_PSI_s{seed}"] = df["delta_PSI"].values if "delta_PSI" in df.columns else np.nan
-        part[f"sig_s{seed}"] = sig.values
-        summary.append(dict(seed=seed, introns_tested=int(df["PValue"].notna().sum()), significant=int(sig.sum())))
-        annot.append(df[key + [c for c in ANNOT if c in df.columns]])
-        merged = part if merged is None else merged.merge(part, on=key, how="outer")
-    seeds = sorted(results)
-    sig_cols = [f"sig_s{s}" for s in seeds]
-    merged[sig_cols] = merged[sig_cols].fillna(False).astype(bool)
-    merged["n_seeds_tested"] = merged[[f"PValue_s{s}" for s in seeds]].notna().sum(axis=1)
-    merged["n_seeds_significant"] = merged[sig_cols].sum(axis=1)
-    merged["median_FDR"] = merged[[f"FDR_s{s}" for s in seeds]].median(axis=1, skipna=True)
-    merged["median_delta_PSI"] = merged[[f"delta_PSI_s{s}" for s in seeds]].median(axis=1, skipna=True)
-    merged["stable"] = merged["n_seeds_significant"] >= min_stable
-    ann = pd.concat(annot).drop_duplicates(key)
-    merged = ann.merge(merged, on=key, how="right")
-    merged = merged.sort_values(["stable", "n_seeds_significant", "median_FDR"], ascending=[False, False, True])
-    return merged, summary
 
 
 def main(argv=None):
@@ -209,27 +143,13 @@ def main(argv=None):
     print(f"{n1}: {len(cells[n1])} cells; {n2}: {len(cells[n2])} cells; {a.n_pseudoreps} pseudo-replicates per side; "
           f"seeds {a.first_seed}..{a.first_seed + a.n_seeds - 1}{' (shuffled labels)' if a.shuffle else ''}", file=sys.stderr)
 
-    os.makedirs(a.output_dir, exist_ok=True)
     seeds = list(range(a.first_seed, a.first_seed + a.n_seeds))
-    for s in seeds:
-        write_split(os.path.join(a.output_dir, f"seed{s}"), split_cells(cells, a.n_pseudoreps, s, a.shuffle),
-                    a.source_col, os.path.abspath(a.source))
-    contrast = f"{n1},{n2}"
-    with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
-        runs = dict(zip(seeds, pool.map(lambda s: run_seed(os.path.join(a.output_dir, f"seed{s}"), contrast, dsf_args, a.dsf),
-                                        seeds)))
-    failed = [s for s, (res, rc) in runs.items() if rc != 0 or not os.path.exists(res)]
-    if failed:
-        sys.exit(f"DSF failed for seed(s) {failed}; see {a.output_dir}/seed<N>/dsf.log")
-    results = {s: pd.read_csv(res, sep="\t", low_memory=False) for s, (res, _) in runs.items()}
-    merged, summary = merge(results, a.min_abs_dpsi, a.min_stable_seeds)
-    merged.to_csv(os.path.join(a.output_dir, "stability.all.tsv"), sep="\t", index=False, na_rep="NA")
-    merged[merged.stable].to_csv(os.path.join(a.output_dir, "stability.stable_introns.tsv"), sep="\t", index=False,
-                                 na_rep="NA")
-    summ = pd.DataFrame(summary)
-    summ.loc[len(summ)] = dict(seed="stable", introns_tested=int((merged.n_seeds_tested > 0).sum()),
-                               significant=int(merged.stable.sum()))
-    summ.to_csv(os.path.join(a.output_dir, "stability.summary.tsv"), sep="\t", index=False)
+    try:
+        _, summ = run_contrast(cells, a.output_dir, a.n_pseudoreps, seeds, a.shuffle, a.source_col,
+                               os.path.abspath(a.source), lambda d, c: run_seed(d, c, dsf_args, a.dsf),
+                               a.min_abs_dpsi, a.min_stable_seeds, jobs=a.jobs)
+    except RuntimeError as exc:
+        sys.exit(f"{exc}; see {a.output_dir}/seed<N>/dsf.log")
     print(summ.to_string(index=False), file=sys.stderr)
 
 
