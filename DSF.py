@@ -1883,7 +1883,9 @@ def run_single_cell_pseudo(args, parser):
     runs = [(a, b, False) for a, b in pairs] + ([(a, b, True) for a, b in pairs] if args.shuffle_control else [])
     merged_all, summ_all = [], []
     for a, b, shuffle in runs:
-        cells = {a: cg.barcode.values[labels == a].tolist(), b: cg.barcode.values[labels == b].tolist()}
+        # the per-seed DSF runs name the sides sideA / sideB: DSF's contrast naming (make_names, the '_vs_' split
+        # behind delta_PSI) does not survive cell-group names with '_' or a leading digit (Cluster_0, 0)
+        cells = {"sideA": cg.barcode.values[labels == a].tolist(), "sideB": cg.barcode.values[labels == b].tolist()}
         tag = psr.contrast_tag(a, b) + (".shuffled" if shuffle else "")
         logger.info(f"\n{'#' * 60}\nContrast {a} vs {b}{' (shuffled labels)' if shuffle else ''}\n{'#' * 60}")
         try:

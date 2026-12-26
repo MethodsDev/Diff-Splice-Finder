@@ -155,6 +155,32 @@ def main():
     check(int(built[built.control == "shuffled"].stable.sum()) == 0, "built-in --shuffle_control: no stable intron")
     check(os.path.exists(os.path.join(bdir, "contrasts", "Xt_vs_Yt", "seed1", "dsf", "sc_results.all.tsv")),
           "built-in: per-contrast seed layout contrasts/<A>_vs_<B>/seed<N>/dsf/")
+    # 6. built-in mode with cluster-style names (underscore, leading digit) keeps delta_PSI, and --null_split runs
+    for names in (("Cluster_0", "Cluster_1"), ("0", "1")):
+        cgf = os.path.join(OUT, f"builtin_cell_groups.{names[0]}.tsv")
+        pd.DataFrame(dict(sample_id="spec", barcode=lab.cell_barcode, cell_group=lab.cell_type.map(dict(zip("XY", names))))
+                     ).to_csv(cgf, sep="\t", index=False)
+        nd = os.path.join(OUT, f"builtin_{names[0]}")
+        extra = ["--min_abs_delta", "0.2"] if names[0] == "0" else ["--null_split", "Cluster_0", "--min_abs_delta", "0.2"]
+        for out_dir, args in ((nd, ["--contrast", ",".join(names), "--min_abs_delta", "0.2"]), (nd + "_null", extra)):
+            if args is extra and names[0] == "0":
+                continue
+            cmd2 = cmd[:cmd.index("--cell_groups") + 1] + [cgf] + [x for x in cmd[cmd.index("--cell_groups") + 2:]
+                                                                    if x not in ("--shuffle_control",)]
+            cmd2 = cmd2[:cmd2.index("--contrast")] + cmd2[cmd2.index("--contrast") + 2:]
+            cmd2[cmd2.index("--output_dir") + 1] = out_dir
+            rc = subprocess.call(cmd2 + args, stdout=open(out_dir + ".log", "w"), stderr=subprocess.STDOUT)
+            check(rc == 0, f"built-in run exits 0 ({os.path.basename(out_dir)})")
+            t = pd.read_csv(os.path.join(out_dir, "stability.all.tsv"), sep="\t").set_index("intron_id")
+            check(t["delta_PSI_s1"].notna().all(), f"{os.path.basename(out_dir)}: delta_PSI present")
+            if out_dir == nd:
+                check(all(bool(t.loc[intron_id(n), "stable"]) for n in ("A1", "A2")),
+                      f"{names}: A1, A2 stable with --min_abs_delta 0.2")
+                check(abs(t.loc[intron_id("A2"), "delta_PSI_s1"] - real.loc[intron_id("A2"), "delta_PSI_s1"]) < 1e-12,
+                      f"{names}: delta_PSI sign = group1 - group2, as the driver")
+            else:
+                check(set(t.contrast) == {"Cluster_0.h1_vs_Cluster_0.h2"} and int(t.stable.sum()) == 0,
+                      "--null_split Cluster_0: halves tested, no stable intron")
     print("ALL SC STABILITY TESTS PASSED")
 
 
