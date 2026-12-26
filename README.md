@@ -817,11 +817,15 @@ python3 DSF.py --single_cell \
 
 ### Within-specimen contrasts (one donor)
 
-With one donor there are no biological replicates. `util/sc_pseudoreplicate_stability.py`
-compares two sets of cells within the specimen (for example two cell types, or two sets
-of clusters): it deals each side's cells at random into pseudo-replicates, runs
-`--single_cell` on them, repeats this over several seeds, and reports an intron as
-stable when it is called under most seeds. `--shuffle` gives the matching null control.
+With one donor there are no biological replicates. `--replicates pseudo` (next section)
+compares cell groups within the specimen: it deals each side's cells at random into
+pseudo-replicates, runs `--single_cell` on them, repeats this over several seeds, and
+reports an intron as stable when it is called under most seeds. `--shuffle_control`
+gives the matching null control.
+
+`util/sc_pseudoreplicate_stability.py` does the same for one contrast whose sides are
+sets of labels (for example two sets of clusters); it uses the same split and merge code
+and gives the same table for the same seeds. `--shuffle` gives the null control.
 
 ```bash
 util/sc_pseudoreplicate_stability.py \
@@ -848,6 +852,126 @@ introns within this specimen; they are not population-level inference. See
 
 See [docs/SINGLE_CELL_UMI_MODE.md](docs/SINGLE_CELL_UMI_MODE.md) for the definitions and a methods description.
 
+## Pseudo-replicates and termini (`--replicates`, `--feature`)
+
+Single-cell DSF has two replicate designs and two feature types:
+
+| | introns (`--feature introns`, default) | termini (`--feature termini`) |
+|---|---|---|
+| donors as replicates (`--replicates donors`, default) | `--single_cell` | pseudobulk per sample x cell group, samples contrasted within each cell group |
+| pseudo-replicates + seed stability (`--replicates pseudo`) | `--single_cell --replicates pseudo` | `--feature termini --replicates pseudo` |
+
+### Pseudo-replicates
+
+For one specimen, contrasts are pairs of cell groups: `--contrast A,B`, `--contrast 'A,B;C,D'`,
+`--contrasts_file pairs.tsv` (one `group1<tab>group2` per line), or every pair (`--contrast all`, the
+default). Groups with fewer than `--min_cells_per_group` cells (default 30) are not tested.
+
+1. For each contrast and seed, the cells of each side are dealt at random into `--n_pseudoreps`
+   pseudo-replicates (default 3), which are the replicates of the test.
+2. This is repeated for `--n_seeds` seeds (default 5, starting at `--first_seed`).
+3. A feature is stable in a contrast when its BH-adjusted p-value is below `--fdr_threshold` and
+   |delta usage| (termini) or |delta PSI| (introns) is at least `--min_abs_delta`, in at least
+   `--min_stable_seeds` seeds (default 4). `--min_abs_delta` defaults to 0.2 for termini and 0 for introns.
+
+Multiple testing is Benjamini-Hochberg within each contrast and seed; there is no correction across contrasts.
+Two controls run on the same data:
+
+* `--shuffle_control` adds a shuffled-label twin of every contrast. The two sides' cells are pooled and dealt back at random with the original side sizes, with a new permutation per seed.
+* `--null_split G1,G2,...` is a control run of its own. Each named group is halved at random (`--null_split_seed`, default 11, on the input's cell order), and the halves are tested against each other.
+
+Both controls should give few or no stable features. Pseudo-replicates measure cell-to-cell sampling noise
+only, so the calls rank features within the specimen; they are not population-level inference.
+
+The two features deal cells differently, so each reproduces its earlier results.
+
+* For introns, the pseudo-replicate deal is `util/sc_pseudoreps.py` `split_cells` (Python `random.Random(seed)`). Each seed runs the donor-mode pipeline with the pseudo-replicates as samples.
+* For termini, it uses numpy `default_rng(1000 * (contrast index + 1) + seed)`.
+
+Intron inputs are the `--single_cell` inputs. `--samples` has one specimen row, and `--cell_groups` holds
+`sample_id`, `barcode`, `cell_group`.
+
+```bash
+python3 DSF.py --single_cell --replicates pseudo \
+    --samples specimen.tsv --cell_groups cell_groups.tsv \
+    --contrast memCD4,naiveCD4 --shuffle_control --min_abs_delta 0.2 \
+    --genome_fa genome.fa --gtf genes.gtf --barcode_tag CB --umi_tag XM \
+    --output_dir pr_introns
+```
+
+Intron outputs:
+
+* `stability.all.tsv`, `stability.stable_introns.tsv` and `stability.summary.tsv` cover all contrasts. Each has `contrast` and `control` (`none`, `shuffled`, `null_split`) columns, plus per seed `PValue_s<N>`, `FDR_s<N>`, `delta_PSI_s<N>` and `sig_s<N>`, and `n_seeds_tested`, `n_seeds_significant`, `median_FDR`, `median_delta_PSI` and `stable`.
+* `contrasts/<A>_vs_<B>[.shuffled]/` holds the same tables for one contrast. Its `seed<N>/` subdirectories contain the split (`samples.tsv`, `cell_groups.tsv`) and the DSF output (`dsf/`). A rerun reuses finished seeds.
+
+### Termini (TSS / PolyA sites)
+
+DSF does not count read ends: the site molecule counts come from LRAA. Either input works:
+
+| option | input |
+|---|---|
+| `--site_counts PREFIX` | LRAA `util/sc/site_usage/site_counts_from_lraa_support.py` output: `PREFIX.site_counts.mtx.gz` (sites x cells MatrixMarket, integer molecules), `PREFIX.sites.tsv.gz` (site id per row), `PREFIX.barcodes.tsv.gz` (`barcode<tab>cell group` per column, no header); site table `PREFIX.sites.tsv` unless `--site_table` is given |
+| `--site_sparse PREFIX` | LRAA `util/sc/site_read_support_to_sparse_matrix.py` output: `PREFIX.TSS-sparseM/` and `PREFIX.PolyA-sparseM/` (10x layout: `matrix.mtx.gz` features x barcodes, `features.tsv.gz` site ids, `barcodes.tsv.gz`); needs `--site_table` and `--cell_groups` (`barcode`, `cell_group`, optional `sample_id`) |
+
+`--site_table` is LRAA's site table (`prep_site_table.py`); DSF reads `site_id`, `kind` (`TSS` / `PolyA`),
+`gene_key`, `gene_symbol` and `competing`. Matrix rows are matched to it by site id. `--cell_groups`, when
+given, overrides the cell groups in `PREFIX.barcodes.tsv.gz`.
+
+For each site, `Y` is the site's molecules and `D` is the molecules of its gene (`gene_key`) at the gene's
+tested sites. The beta-binomial engine tests `Y` out of `D` with the cell group (pseudo) or the sample group
+(donors) as the factor. The site filter runs once per site kind (`--site_kinds`, default `TSS,PolyA`) on the
+cell-group pseudobulks, before any test:
+
+| option | default | rule |
+|---|---|---|
+| (site table) | | competing sites with a `gene_key` only |
+| `--min_site_usage`, `--min_gene_group_count` | 0.1, 20 | usage >= 0.1 with >= 20 gene molecules in at least one cell group |
+| `--min_site_count` | 10 | >= 10 molecules over all cells |
+| `--min_sites_per_gene` | 2 | >= 2 such sites per gene |
+
+Per contrast, as for introns, the alternative-observed filter applies (`D - Y >= --min_other_depth` in
+`>= --min_other_samples` replicates). So does the Tarone testability filter (`--testable_filter`). It is
+label-blind and works on the contrast's pooled `Y` and `D - Y`, for sites with gene molecules on both sides.
+Only the `betabinom` engine is supported for termini.
+
+```bash
+# one specimen, every pair of cell groups, with shuffled twins
+python3 DSF.py --feature termini --replicates pseudo --site_counts lraa/PBMCs \
+    --shuffle_control --cpu 4 --output_dir termini_pr
+
+# null-split control: three groups halved
+python3 DSF.py --feature termini --replicates pseudo --site_counts lraa/PBMCs \
+    --null_split Cluster_0,Cluster_1,Cluster_3 --null_split_seed 11 --cpu 4 --output_dir termini_null11
+
+# donors: samples.tsv has sample_id, group and site_counts (an LRAA prefix per sample)
+python3 DSF.py --feature termini --samples samples.tsv --site_table sites.tsv \
+    --contrast ALS,control --min_cells_per_pseudobulk 50 --cpu 4 --output_dir termini_donors
+```
+
+Pseudo-replicate outputs are written per site kind `K` in the layout that LRAA's
+`annotate_site_usage_events.py --dexseq_prefix <output_dir>/termini --kind K` reads. Shuffled twins use
+the prefix `termini_shuffled` and null-split runs `termini_null`.
+
+| file | contents |
+|---|---|
+| `termini.K.pairwise.tsv.gz` | one row per site x contrast tested under any seed: `gene_key`, `site_id`, `cluster_A`, `cluster_B`, `pvalue` (first seed), `padj` (the `--min_stable_seeds`-th smallest per-seed padj, so `padj < FDR` means significant in enough seeds), `reads_A`, `gene_reads_A`, `usage_A`, `reads_B`, `gene_reads_B`, `usage_B`, `delta_usage` (= `usage_B - usage_A`, from the cell-group pseudobulks), `tarone_testable`, `p_seed<N>`, `padj_seed<N>`, `n_seeds_tested`, `n_seeds_sig`, `stable` |
+| `termini.K.genes.tsv` | `gene_key`, `gene_symbol`, `n_seeds_significant` (max over the gene's rows), `median_q` (NA) |
+| `termini.K.sites.tsv` | `site_id`, `n_seeds_confirmed` (max `n_seeds_sig` over contrasts) |
+| `termini.K.cluster_usage.tsv.gz` | `site_id`, `gene_key`, `cluster`, `reads`, `gene_reads`, `usage` per cell group |
+| `termini.K.contrasts.tsv` | per contrast: sites testable, tested in the first seed, and stable |
+
+A switch event (the reciprocal pair of sites, FSM support, flags, tandem class) is called downstream by LRAA,
+not by DSF.
+
+In donor mode, cells are pooled per sample and cell group, and a pseudobulk needs at least
+`--min_cells_per_pseudobulk` cells. Within each cell group (`--sc_groups` restricts them) the `--group_col`
+groups of the samples are contrasted (`--contrast g1,g2`; `--batch_col` and `--covariate_cols` allowed), and
+BH runs per cell group. The outputs per kind are as follows.
+
+* `termini.K.donor_results.tsv.gz` has one row per tested site and cell group. Its columns are `pvalue`, `padj`, the reads, gene reads and usage of each group, `delta_usage` (= group1 - group2, as DSF's `delta_PSI`), `logFC`, `bb_psi_group1/2`, `bb_rho`, the covered samples per group, `tarone_testable`, `alt_observed` and `significant` (`padj < --fdr_threshold` and |delta usage| >= `--min_abs_delta`).
+* `termini.K.significant_sites.tsv` holds the significant rows.
+* `termini.K.cluster_usage.tsv.gz` gives the usage per cell group.
+
 ## Testing
 
 ### Quick Integration Test
@@ -866,7 +990,8 @@ This runs a quick test (~1-2 minutes) using a small dataset (550 introns). It va
 ### Single-cell and bulk regression tests
 ```bash
 make test-sc                # synthetic UMI fixture: counts, site components, retention, BAM = read table
-make test-sc-stability      # within-specimen pseudo-replicates over seeds: split, stable calls, shuffled null
+make test-sc-stability      # within-specimen pseudo-replicates over seeds: split, stable calls, shuffled null, built-in mode
+make test-sc-termini        # synthetic termini: pseudo-replicates, controls, LRAA output layout, sparse input, donors
 make test-bulk-regression   # bulk tests, compared with the pre-single-cell master snapshot (testing/expected_bulk/)
 ```
 

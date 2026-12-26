@@ -21,11 +21,15 @@ mode for that purpose. It must not be interpreted as population-level inference.
 The donor pseudobulk route is now implemented as `--single_cell`, with
 molecule (UMI) counting, cell-group pseudobulks and a beta-binomial engine; see
 [SINGLE_CELL_UMI_MODE.md](SINGLE_CELL_UMI_MODE.md). For one donor,
-`util/sc_pseudoreplicate_stability.py` runs a within-specimen contrast on random
-cell pseudo-replicates, repeated over seeds, and reports how often each intron is
-called (section "Implemented: pseudo-replicates with seed stability" below). The
-rest of the micro-pseudobulk workflow below, including its validation gate,
-remains a proposal.
+`--replicates pseudo` runs within-specimen contrasts between cell groups on random
+cell pseudo-replicates, repeated over seeds, and reports how often each feature is
+called (section "Implemented: pseudo-replicates with seed stability" below).
+`util/sc_pseudoreplicate_stability.py` remains as a driver for one intron contrast
+whose sides are sets of labels. Both replicate designs also apply to termini
+(TSS and PolyA site usage, `--feature termini`) from LRAA's per-cell site counts;
+see the README section "Pseudo-replicates and termini". The rest of the
+micro-pseudobulk workflow below, including its validation gate, remains a
+proposal.
 
 ## What Can Be Reused
 
@@ -212,30 +216,55 @@ combined as independent evidence.
 
 ### Implemented: pseudo-replicates with seed stability
 
-`util/sc_pseudoreplicate_stability.py` implements the repeated-partition part of
-this workflow on top of `--single_cell`:
+`DSF.py --replicates pseudo` implements the repeated-partition part of this
+workflow, for introns (`--single_cell`) and for termini (`--feature termini`):
 
-1. The two sides of the contrast are sets of cell labels (cell types or
-   clusters) from one specimen.
-2. Each side's cells are dealt at random into `--n_pseudoreps` disjoint
-   pseudo-replicates of near-equal size (default 3). Each becomes a DSF sample;
-   all cells sit in one cell group.
-3. `DSF.py --single_cell` runs on the split, with the beta-binomial engine by
-   default.
-4. Steps 2-3 are repeated for `--n_seeds` seeds (default 5). An intron is
-   *stable* when DSF calls it significant (and, optionally, |delta PSI| >=
-   `--min_abs_dpsi`) under at least `--min_stable_seeds` of them (default 4).
-5. `--shuffle` permutes the side labels over the pooled cells (sizes kept) before
-   each split, as a null control run next to the real contrast.
+1. A contrast is a pair of cell groups (cell types or clusters) from one
+   specimen: `--contrast A,B`, a list (`'A,B;C,D'` or `--contrasts_file`), or
+   every pair (`all`, the default). Groups with fewer than
+   `--min_cells_per_group` cells (default 30) are not tested.
+2. For each contrast and seed, each side's cells are dealt at random into
+   `--n_pseudoreps` disjoint pseudo-replicates of near-equal size (default 3).
+   These are the replicates of the test.
+3. The beta-binomial test runs on that split. For introns, each seed runs the
+   donor-mode `--single_cell` pipeline with the pseudo-replicates as samples.
+   For termini, a site's molecules are tested against its gene's molecules at
+   the gene's tested sites.
+4. Steps 2-3 are repeated for `--n_seeds` seeds (default 5). A feature is
+   *stable* in a contrast when its BH-adjusted p-value is below
+   `--fdr_threshold` and |delta PSI| or |delta usage| >= `--min_abs_delta`
+   under at least `--min_stable_seeds` seeds (default 4). The default
+   `--min_abs_delta` is 0 for introns and 0.2 for termini. BH runs within each
+   contrast and seed, with no correction across contrasts.
+5. Controls on the same data:
+   * `--shuffle_control` adds a shuffled-label twin of every contrast. The two sides' cells are pooled and dealt back at random, sizes kept, with a new permutation per seed.
+   * `--null_split G1,G2,...` is a separate run that halves each named group at random and tests the halves against each other.
+
+The two features keep the seeding of their earlier drivers:
+
+* introns use `random.Random(seed)`;
+* termini use numpy `default_rng(1000 * (contrast index + 1) + seed)`.
+
+`util/sc_pseudoreplicate_stability.py` runs one intron contrast whose sides are
+sets of labels (`--group1 NAME=l1,l2`). It uses the same split and merge code
+and gives the same stability table for the same seeds. Its `--shuffle` is the
+shuffled-label control.
 
 The per-seed p-values are not combined: the partitions reuse the same cells, so
 they are dependent. The seed count is a stability measure, and the p-values stay
 exploratory, donor-conditional statistics, as described below.
 
-Outputs: `seed<N>/` (the split and DSF's output for that seed),
-`stability.all.tsv` (per intron: PValue, FDR, delta PSI and call under each
-seed; `n_seeds_significant`, `median_FDR`, `median_delta_PSI`, `stable`),
-`stability.stable_introns.tsv` and `stability.summary.tsv`.
+Intron outputs:
+
+* `stability.all.tsv` gives, per contrast, control and intron, the PValue, FDR, delta PSI and call under each seed, plus `n_seeds_significant`, `median_FDR`, `median_delta_PSI` and `stable`.
+* `stability.stable_introns.tsv` and `stability.summary.tsv`.
+* `contrasts/<A>_vs_<B>/seed<N>/` holds the split and DSF's output for that seed. The driver writes `seed<N>/` directly.
+
+The termini outputs use the per-site x contrast layout that LRAA's site-switch
+event caller reads (`termini.<K>.pairwise.tsv.gz` and companions).
+
+Termini in donor mode pool cells per sample x cell group and contrast the
+samples' groups within each cell group, as `--single_cell` does for introns.
 
 ### Interpretation of edgeR results
 
