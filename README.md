@@ -872,7 +872,9 @@ default). Groups with fewer than `--min_cells_per_group` cells (default 30) are 
 2. This is repeated for `--n_seeds` seeds (default 5, starting at `--first_seed`).
 3. A feature is stable in a contrast when its BH-adjusted p-value is below `--fdr_threshold` and
    |delta usage| (termini) or |delta PSI| (introns) is at least `--min_abs_delta`, in at least
-   `--min_stable_seeds` seeds (default 4). `--min_abs_delta` defaults to 0.2 for termini and 0 for introns.
+   `--min_stable_seeds` seeds (default 4). Each seed is gated on its own delta (the usage of that seed's
+   pseudo-replicates; for a shuffled twin, between the shuffled sides). `--min_abs_delta` defaults to 0.2 for
+   termini and 0 for introns.
 
 Multiple testing is Benjamini-Hochberg within each contrast and seed; there is no correction across contrasts.
 Two controls run on the same data:
@@ -883,10 +885,11 @@ Two controls run on the same data:
 Both controls should give few or no stable features. Pseudo-replicates measure cell-to-cell sampling noise
 only, so the calls rank features within the specimen; they are not population-level inference.
 
-The two features deal cells differently, so each reproduces its earlier results.
+The two features deal cells differently.
 
-* For introns, the pseudo-replicate deal is `util/sc_pseudoreps.py` `split_cells` (Python `random.Random(seed)`). Each seed runs the donor-mode pipeline with the pseudo-replicates as samples.
-* For termini, it uses numpy `default_rng(1000 * (contrast index + 1) + seed)`.
+* For introns, the pseudo-replicate deal is `util/sc_pseudoreps.py` `split_cells` (Python `random.Random(seed)`), as in `util/sc_pseudoreplicate_stability.py`. Each seed runs the donor-mode pipeline with the pseudo-replicates as samples, with the sides named `sideA` / `sideB` (cell-group names with `_` or a leading digit would break DSF's contrast naming).
+* For termini with the beta-binomial engine, each contrast is dealt by a numpy generator seeded with a hash of `A|B|seed`. A pair therefore gets the same splits whether it is run alone or under `all`.
+* For termini with the DEXSeq engine, every cell group is dealt once per seed (R `set.seed(seed)`, as LRAA's `site_usage_dexseq.R`), and shuffled twins are re-dealt from the pair's hash seed.
 
 Intron inputs are the `--single_cell` inputs. `--samples` has one specimen row, and `--cell_groups` holds
 `sample_id`, `barcode`, `cell_group`.
@@ -932,7 +935,10 @@ cell-group pseudobulks, before any test:
 Per contrast, as for introns, the alternative-observed filter applies (`D - Y >= --min_other_depth` in
 `>= --min_other_samples` replicates). So does the Tarone testability filter (`--testable_filter`). It is
 label-blind and works on the contrast's pooled `Y` and `D - Y`, for sites with gene molecules on both sides.
-Only the `betabinom` engine is supported for termini.
+Two engines test termini (`--termini_engine`):
+
+* `betabinom` (default) runs the beta-binomial test per contrast, with the filters above.
+* `dexseq` (pseudo-replicates only) runs the test of LRAA's `util/sc/site_usage/site_usage_dexseq.R`, with sites as DEXSeq's exon bins and genes as its groups. For each seed it fits DEXSeq on all cell groups at once (`~ sample + exon + cluster:exon` vs `~ sample + exon`), estimating dispersions in `--dexseq_dispersion_parts` fixed blocks (default 8) so that results do not depend on `--cpu`. Genes enter the pairwise tests when their gene q (`perGeneQValue`) is below `--fdr_threshold` in at least `--min_stable_seeds` seeds. For each seed and pair, a DEXSeq LRT on the pair's pseudo-replicates uses that seed's all-group dispersions, and BH runs within the pair. The alternative-observed and Tarone filters do not apply. Pseudo-replicates, sites and fits are the same as `site_usage_dexseq.R`'s, so a seed's pairwise p-values equal that script's for the same seed. The engine needs the DEXSeq R package; its gene q values are written to `termini.K.dexseq_genes.tsv`, and the `tarone_testable` column becomes `gene_screened`.
 
 ```bash
 # one specimen, every pair of cell groups, with shuffled twins
@@ -954,8 +960,8 @@ the prefix `termini_shuffled` and null-split runs `termini_null`.
 
 | file | contents |
 |---|---|
-| `termini.K.pairwise.tsv.gz` | one row per site x contrast tested under any seed: `gene_key`, `site_id`, `cluster_A`, `cluster_B`, `pvalue` (first seed), `padj` (the `--min_stable_seeds`-th smallest per-seed padj, so `padj < FDR` means significant in enough seeds), `reads_A`, `gene_reads_A`, `usage_A`, `reads_B`, `gene_reads_B`, `usage_B`, `delta_usage` (= `usage_B - usage_A`, from the cell-group pseudobulks), `tarone_testable`, `p_seed<N>`, `padj_seed<N>`, `n_seeds_tested`, `n_seeds_sig`, `stable` |
-| `termini.K.genes.tsv` | `gene_key`, `gene_symbol`, `n_seeds_significant` (max over the gene's rows), `median_q` (NA) |
+| `termini.K.pairwise.tsv.gz` | one row per site x contrast tested under any seed: `gene_key`, `site_id`, `cluster_A`, `cluster_B`, `pvalue` (first seed), `padj` (the `--min_stable_seeds`-th smallest per-seed padj, so `padj < FDR` means significant in enough seeds), `reads_A`, `gene_reads_A`, `usage_A`, `reads_B`, `gene_reads_B`, `usage_B`, `delta_usage` (= `usage_B - usage_A`, from the cell-group pseudobulks), `tarone_testable`, `p_seed<N>`, `padj_seed<N>`, `delta_seed<N>` (the delta the seed's call is gated on), `n_seeds_tested`, `n_seeds_sig`, `stable` |
+| `termini.K.genes.tsv` | `gene_key`, `gene_symbol`, `n_seeds_significant` (max over the gene's rows), `median_q` (DEXSeq engine: median gene q over seeds; NA otherwise) |
 | `termini.K.sites.tsv` | `site_id`, `n_seeds_confirmed` (max `n_seeds_sig` over contrasts) |
 | `termini.K.cluster_usage.tsv.gz` | `site_id`, `gene_key`, `cluster`, `reads`, `gene_reads`, `usage` per cell group |
 | `termini.K.contrasts.tsv` | per contrast: sites testable, tested in the first seed, and stable |
@@ -968,7 +974,7 @@ In donor mode, cells are pooled per sample and cell group, and a pseudobulk need
 groups of the samples are contrasted (`--contrast g1,g2`; `--batch_col` and `--covariate_cols` allowed), and
 BH runs per cell group. The outputs per kind are as follows.
 
-* `termini.K.donor_results.tsv.gz` has one row per tested site and cell group. Its columns are `pvalue`, `padj`, the reads, gene reads and usage of each group, `delta_usage` (= group1 - group2, as DSF's `delta_PSI`), `logFC`, `bb_psi_group1/2`, `bb_rho`, the covered samples per group, `tarone_testable`, `alt_observed` and `significant` (`padj < --fdr_threshold` and |delta usage| >= `--min_abs_delta`).
+* `termini.K.donor_results.tsv.gz` has one row per tested site and cell group. Its columns are `pvalue`, `padj`, the reads, gene reads and usage of each group, `delta_usage` (= group1 - group2, as DSF's `delta_PSI`), `logFC`, `bb_psi_group1/2`, `bb_rho`, the covered samples per group, `tarone_testable`, `alt_observed` and `significant` (`padj < --fdr_threshold` and |delta usage| >= `--min_abs_delta`). In donor mode, too, `--min_abs_delta` defaults to 0.2 for termini; give `--min_abs_delta 0` to call on padj alone.
 * `termini.K.significant_sites.tsv` holds the significant rows.
 * `termini.K.cluster_usage.tsv.gz` gives the usage per cell group.
 

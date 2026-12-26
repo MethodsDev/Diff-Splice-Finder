@@ -237,13 +237,14 @@ workflow, for introns (`--single_cell`) and for termini (`--feature termini`):
    `--min_abs_delta` is 0 for introns and 0.2 for termini. BH runs within each
    contrast and seed, with no correction across contrasts.
 5. Controls on the same data:
-   * `--shuffle_control` adds a shuffled-label twin of every contrast. The two sides' cells are pooled and dealt back at random, sizes kept, with a new permutation per seed.
+   * `--shuffle_control` adds a shuffled-label twin of every contrast. The two sides' cells are pooled and dealt back at random, sizes kept, with a new permutation per seed. Its seeds are gated on the shuffled sides' own delta.
    * `--null_split G1,G2,...` is a separate run that halves each named group at random and tests the halves against each other.
 
-The two features keep the seeding of their earlier drivers:
+Seeding:
 
-* introns use `random.Random(seed)`;
-* termini use numpy `default_rng(1000 * (contrast index + 1) + seed)`.
+* introns use `random.Random(seed)`, as the driver does;
+* termini (beta-binomial engine) use a numpy generator seeded with a hash of `A|B|seed`, so a pair gets the same splits alone or among other contrasts;
+* termini with `--termini_engine dexseq` deal all cell groups once per seed (R `set.seed(seed)`) and fit DEXSeq on all of them. This is the test of LRAA's `site_usage_dexseq.R`, then run per pair with the all-group dispersions and BH within the pair.
 
 `util/sc_pseudoreplicate_stability.py` runs one intron contrast whose sides are
 sets of labels (`--group1 NAME=l1,l2`). It uses the same split and merge code

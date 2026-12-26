@@ -12,23 +12,28 @@ Bulk mode and the existing single-cell defaults are unchanged.
 - --replicates pseudo: built-in within-specimen mode. For each contrast between two cell
   groups (--contrast A,B, a ';'-separated list, --contrasts_file, or all pairs) the cells of
   each side are dealt into --n_pseudoreps pseudo-replicates over --n_seeds seeds; a feature is
-  stable when padj < --fdr_threshold and |delta| >= --min_abs_delta in >= --min_stable_seeds
-  seeds. BH within each contrast. Controls: --shuffle_control (shuffled-label twin of every
+  stable when padj < --fdr_threshold and |delta| >= --min_abs_delta (that seed's own delta) in
+  >= --min_stable_seeds seeds. BH within each contrast. Controls: --shuffle_control (shuffled-label twin of every
   contrast, new permutation per seed) and --null_split (named groups halved at random,
   --null_split_seed). Groups below --min_cells_per_group are not tested.
 - Introns: --single_cell --replicates pseudo runs the single-cell pipeline per seed with the
   pseudo-replicates as samples; combined stability.all.tsv with contrast and control columns,
   per contrast contrasts/<A>_vs_<B>/seed<N>/. util/sc_pseudoreplicate_stability.py keeps its
-  CLI and outputs and shares the split / merge code (util/sc_pseudoreps.py).
+  CLI and outputs and shares the split / merge code (util/sc_pseudoreps.py). Both run DSF with
+  the sides named sideA / sideB, so side names with '_' or a leading digit keep delta_PSI.
 - --feature termini: TSS / PolyA site usage from LRAA's per-cell site counts (--site_counts
   combined files or --site_sparse 10x dirs, with LRAA's --site_table); DSF does not count read
   ends. Site vs the gene's molecules at its tested sites, beta-binomial engine, LRAA-style site
   filter (--min_site_usage, --min_gene_group_count, --min_site_count, --min_sites_per_gene),
   alternative-observed and Tarone filters per contrast. Pseudo-replicate outputs in the layout
   of LRAA's annotate_site_usage_events.py (termini.<K>.pairwise.tsv.gz, genes, sites,
-  cluster_usage), with per-seed p / padj and filter outcomes. Donor mode: pseudobulk per
-  sample x cell group, sample groups contrasted within each cell group
-  (termini.<K>.donor_results.tsv.gz).
+  cluster_usage), with per-seed p / padj / delta and filter outcomes. Each contrast is dealt
+  from a hash of its group names and the seed. Donor mode: pseudobulk per sample x cell group,
+  sample groups contrasted within each cell group (termini.<K>.donor_results.tsv.gz); its
+  significance call also needs |delta usage| >= --min_abs_delta (default 0.2).
+- --termini_engine dexseq (pseudo-replicates): LRAA site_usage_dexseq.R's DEXSeq test, all
+  cell groups fitted per seed (--dexseq_dispersion_parts fixed blocks), a gene screen, then a
+  per-pair LRT per seed with the all-group dispersions and BH within each pair.
 - --samples and --contrast are checked after argument parsing (not needed for termini
   pseudo-replicate runs).
 - Tests: make test-sc-termini; make test-sc-stability also checks that the built-in mode
