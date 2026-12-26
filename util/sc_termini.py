@@ -57,6 +57,7 @@ import gzip
 import hashlib
 import logging
 import os
+import subprocess
 import sys
 from math import erfc, sqrt
 
@@ -369,7 +370,78 @@ def pseudo_contrasts(M, sites, labels, groups, pairs, a, shuffle):
     return finish_pairs(rows), pd.DataFrame(summ), cc, gt
 
 
-def write_pseudo(prefix, kind, out, summ, sites, groups, cc, gt):
+def dexseq_contrasts(M, sites, labels, groups, runs, a, kind):
+    """--termini_engine dexseq: util/run_termini_dexseq.R fits all groups per seed (LRAA site_usage_dexseq.R's test),
+    screens genes, and runs each pair's LRT per seed with the all-group dispersions, BH within the pair.
+    runs: [(name, pairs, shuffle)] sharing the fits. -> {name: (pairwise rows, per-contrast summary)}, cc, gt."""
+    gk = sites.gene_key.values
+    cc = pseudobulk(M, labels, groups)
+    gt = gene_tot(cc, gk)
+    gi = {g: i for i, g in enumerate(groups)}
+    seeds = list(range(a.first_seed, a.first_seed + a.n_seeds))
+    wd = os.path.join(a.output_dir, "workdir", f"dexseq.{kind}")
+    os.makedirs(wd, exist_ok=True)
+    keep = np.where(pd.Series(labels).notna().values)[0]
+    scipy.io.mmwrite(os.path.join(wd, "counts.mtx"), sp.coo_matrix(M[:, keep]), field="integer")
+    sites[["site_id", "gene_key"]].to_csv(os.path.join(wd, "sites.tsv"), sep="\t", index=False)
+    pd.DataFrame(dict(barcode=[f"c{i}" for i in keep], group=labels[keep])).to_csv(
+        os.path.join(wd, "cells.tsv"), sep="\t", index=False)
+    plist, pseeds = [], []
+    for name, prs, shuffle in runs:
+        for A, B in prs:
+            pid = len(plist)
+            plist.append(dict(pair_id=pid, cluster_A=A, cluster_B=B, shuffle=int(shuffle), run=name))
+            pseeds += [dict(pair_id=pid, seed=s, rng_seed=pair_seed(A, B, s) % 2147483647) for s in seeds]
+    pairs = pd.DataFrame(plist)
+    pairs.drop(columns="run").to_csv(os.path.join(wd, "pairs.tsv"), sep="\t", index=False)
+    pd.DataFrame(pseeds).to_csv(os.path.join(wd, "pair_seeds.tsv"), sep="\t", index=False)
+    cmd = ["Rscript", os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_termini_dexseq.R"),
+           "--counts", os.path.join(wd, "counts.mtx"), "--sites", os.path.join(wd, "sites.tsv"),
+           "--cells", os.path.join(wd, "cells.tsv"), "--pairs", os.path.join(wd, "pairs.tsv"),
+           "--pair_seeds", os.path.join(wd, "pair_seeds.tsv"), "--seeds", ",".join(map(str, seeds)),
+           "--pseudoreps", str(a.n_pseudoreps), "--fdr", str(a.fdr_threshold),
+           "--min_stable_seeds", str(a.min_stable_seeds), "--dispersion_parts", str(a.dexseq_dispersion_parts),
+           "--cpu", str(max(1, a.cpu)), "--output", os.path.join(wd, "dexseq")]
+    logger.info(f"{kind}: DEXSeq ({len(pairs)} contrasts x {len(seeds)} seeds): {' '.join(cmd)}")
+    with open(os.path.join(wd, "dexseq.log"), "w") as log:
+        rc = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT)
+    if rc != 0:
+        raise RuntimeError(f"DEXSeq engine failed (exit {rc}); see {wd}/dexseq.log")
+    genes = pd.read_csv(os.path.join(wd, "dexseq.genes.tsv"), sep="\t")
+    res = pd.read_csv(os.path.join(wd, "dexseq.pairs.tsv.gz"), sep="\t")
+    pos = {s: i for i, s in enumerate(sites.site_id)}
+    res["row"] = res.site_id.map(pos)
+    sidx = {s: i for i, s in enumerate(seeds)}
+    out = {}
+    na = np.full(len(sites), np.nan)
+    screened = set(genes.gene_key[genes.screened.astype(str).str.upper() == "TRUE"])
+    for name, prs, shuffle in runs:
+        rows, summ = [], []
+        for _, pr in pairs[pairs.run == name].iterrows():
+            A, B = pr.cluster_A, pr.cluster_B
+            r = res[res.pair_id == pr.pair_id]
+            P = np.full((len(seeds), len(sites)), np.nan)
+            Q, DELTA = P.copy(), P.copy()
+            si, ri = r.seed.map(sidx).values, r.row.values
+            P[si, ri] = r.pvalue.values
+            Q[si, ri] = r.padj.values
+            with np.errstate(invalid="ignore", divide="ignore"):
+                DELTA[si, ri] = (r.reads_B / r.gene_reads_B - r.reads_A / r.gene_reads_A).values
+            tested = ~np.isnan(P)
+            d = assemble_pair(A, B, sites, cc, gt, gi, P, Q, DELTA, tested, na, seeds, a)
+            rows.append(d)
+            summ.append(dict(cluster_A=A, cluster_B=B, testable=int(np.isin(gk, list(screened)).sum()),
+                             tested_seed1=int(tested[0].sum()), stable=int(d.stable.sum())))
+            logger.info(f"pair {A} vs {B}{' (shuffled)' if shuffle else ''}: screened sites "
+                        f"{summ[-1]['testable']}, tested (seed {seeds[0]}) {summ[-1]['tested_seed1']}, "
+                        f"stable {summ[-1]['stable']}")
+        o = finish_pairs(rows).rename(columns={"tarone_testable": "gene_screened"})
+        o["gene_screened"] = o.gene_key.isin(screened)
+        out[name] = (o, pd.DataFrame(summ))
+    return out, cc, gt, genes
+
+
+def write_pseudo(prefix, kind, out, summ, sites, groups, cc, gt, gene_q=None):
     pre = f"{prefix}.{kind}"
     out.to_csv(f"{pre}.pairwise.tsv.gz", sep="\t", index=False, na_rep="NA")
     sym = dict(zip(sites.site_id, sites.gene_symbol))
@@ -377,6 +449,9 @@ def write_pseudo(prefix, kind, out, summ, sites, groups, cc, gt):
     g["gene_symbol"] = [sym.get(s, "") for s in g.site]
     g["n_seeds_significant"] = g.n
     g["median_q"] = np.nan
+    if gene_q is not None:
+        qc = [c for c in gene_q.columns if c.startswith("q_seed")]
+        g["median_q"] = g.gene_key.map(dict(zip(gene_q.gene_key, gene_q[qc].median(axis=1, skipna=True))))
     g[["gene_key", "gene_symbol", "n_seeds_significant", "median_q"]].to_csv(f"{pre}.genes.tsv", sep="\t", index=False,
                                                                              na_rep="NA")
     out.groupby("site_id").n_seeds_sig.max().rename("n_seeds_confirmed").reset_index().to_csv(
@@ -418,6 +493,13 @@ def run_pseudo(a, M_all, sites_all, cells, kinds):
     for kind in kinds:
         sites, M = select_sites(M_all, sites_all, kind, labels, groups, a)
         logger.info(f"{kind}: {len(sites)} sites in {sites.gene_key.nunique()} genes pass the site filter")
+        if a.termini_engine == "dexseq":
+            res, cc, gt, gene_q = dexseq_contrasts(M, sites, labels, groups, runs, a, kind)
+            gene_q.to_csv(os.path.join(a.output_dir, f"termini.{kind}.dexseq_genes.tsv"), sep="\t", index=False,
+                          na_rep="NA")
+            for name, _, _ in runs:
+                write_pseudo(os.path.join(a.output_dir, name), kind, *res[name], sites, groups, cc, gt, gene_q)
+            continue
         for name, prs, shuffle in runs:
             logger.info(f"=== {kind} {name} ===")
             out, summ, cc, gt = pseudo_contrasts(M, sites, labels, groups, prs, a, shuffle)

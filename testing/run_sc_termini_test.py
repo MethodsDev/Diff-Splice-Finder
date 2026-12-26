@@ -19,7 +19,9 @@ Checks:
   3. the same data as LRAA's per-kind sparse dirs + --cell_groups give the same pairwise table; --contrast X,Y
      tests only that pair;
   4. donors: 3 case + 3 control samples, cell groups T and B; GT1 differs between case and control in T only:
-     significant in T, not in B; GT2 never.
+     significant in T, not in B; GT2 never;
+  5. --termini_engine dexseq (skipped without the DEXSeq R package), on the same design plus 60 overdispersed
+     background genes: GT1 / GP1 sites stable in X vs Y, equal-usage genes not, shuffled twins 0 stable.
 """
 import gzip
 import os
@@ -74,9 +76,9 @@ def gene_key(g):
     return f"{g}|chrT|+"
 
 
-def site_table(path):
-    rows = [dict(site_id=s, kind=k, chrom="chrT", strand="+", pos=s.split(":")[2], gene_symbol=g,
-                 gene_key=gene_key(g), competing=c) for s, k, g, c in SITES]
+def site_table(path, sites=None):
+    rows = [dict(site_id=s, kind=k, chrom=s.split(":")[1], strand="+", pos=s.split(":")[2], gene_symbol=g,
+                 gene_key=gene_key(g), competing=c) for s, k, g, c in (sites or SITES)]
     pd.DataFrame(rows).to_csv(path, sep="\t", index=False)
 
 
@@ -91,7 +93,8 @@ def simulate(rng, conds, mean=6):
     return M
 
 
-def write_combined(prefix, M, barcodes, groups):
+def write_combined(prefix, M, barcodes, groups, sites=None):
+    sites = sites or SITES
     m = sp.coo_matrix(M)
     with gzip.open(prefix + ".site_counts.mtx.gz", "wt") as fh:
         fh.write("%%MatrixMarket matrix coordinate integer general\n")
@@ -99,10 +102,10 @@ def write_combined(prefix, M, barcodes, groups):
         for r, c, v in zip(m.row + 1, m.col + 1, m.data):
             fh.write(f"{r} {c} {v}\n")
     with gzip.open(prefix + ".sites.tsv.gz", "wt") as fh:
-        fh.writelines(s[0] + "\n" for s in SITES)
+        fh.writelines(s[0] + "\n" for s in sites)
     with gzip.open(prefix + ".barcodes.tsv.gz", "wt") as fh:
         fh.writelines(f"{b}\t{g}\n" for b, g in zip(barcodes, groups))
-    site_table(prefix + ".sites.tsv")
+    site_table(prefix + ".sites.tsv", sites)
 
 
 def write_sparse(prefix, M, barcodes):
@@ -237,6 +240,44 @@ def main():
     r = gt1[(gt1.cell_group == "T") & (gt1.site_id == "TSS:chrT:1000:+")].iloc[0]
     check(r.delta_usage > 0.3 and abs(r.delta_usage - (r.usage_group1 - r.usage_group2)) < 1e-12,
           f"donors: delta_usage = case - control ({r.delta_usage:.2f})")
+    # 5. DEXSeq engine
+    if subprocess.call(["Rscript", "-e", "suppressPackageStartupMessages(library(DEXSeq))"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+        print("[sc-termini] SKIP: --termini_engine dexseq (R package DEXSeq not installed)")
+    else:
+        rng = np.random.default_rng(21)
+        bg = []
+        for i in range(60):
+            n_sites = 2 + i % 2
+            base = rng.dirichlet(np.ones(n_sites) * 2)
+            bg.append((f"BG{i}", "TSS" if i % 2 else "PolyA", base))
+        sites_dx = SITES + [(f"{k}:chrB:{1000 * i + j * 100}:+", k, g, "True")
+                            for i, (g, k, base) in enumerate(bg) for j in range(len(base))]
+        rows_dx = []
+        for g, k, base in bg:
+            Mg = np.zeros((len(base), len(groups)), int)
+            for j in range(len(groups)):
+                Mg[:, j] = rng.multinomial(rng.poisson(5), rng.dirichlet(base * 4))
+            rows_dx.append(Mg)
+        Mdx = np.vstack([M] + rows_dx)
+        spec_dx = os.path.join(OUT, "spec_dx")
+        write_combined(spec_dx, Mdx, barcodes, groups, sites_dx)
+        out = dsf("dexseq", "--replicates", "pseudo", "--site_counts", spec_dx, "--termini_engine", "dexseq",
+                  "--shuffle_control", "--contrast", "X,Y;Y,Z")
+        for kind in ("TSS", "PolyA"):
+            pw = read_pw(out, "termini", kind)
+            check(all(c in pw.columns for c in PAIRWISE_COLS + ["p_seed1", "padj_seed5", "delta_seed1", "stable",
+                                                              "gene_screened"]),
+                  f"dexseq {kind}: pairwise layout")
+            check(os.path.exists(os.path.join(out, f"termini.{kind}.dexseq_genes.tsv")), f"dexseq {kind}: gene q table")
+            st = set(zip(pw.site_id[pw.stable], pw.cluster_A[pw.stable], pw.cluster_B[pw.stable]))
+            for site in DIFF:
+                if site.startswith(kind):
+                    check((site, "X", "Y") in st and (site, "Y", "Z") not in st,
+                          f"dexseq: {site} stable in X vs Y, not in Y vs Z")
+            check(not any(x in NULL_SITES for x, _, _ in st), f"dexseq {kind}: equal-usage genes not stable")
+            sh = read_pw(out, "termini_shuffled", kind)
+            check(len(sh) > 0 and int(sh.stable.sum()) == 0, f"dexseq {kind}: shuffled twins 0 stable ({len(sh)} rows)")
     print("[sc-termini] all checks passed")
 
 

@@ -1914,8 +1914,8 @@ def run_single_cell_pseudo(args, parser):
 
 def run_termini(args, parser):
     """--feature termini: TSS / PolyA site usage from LRAA's per-cell site counts (util/sc_termini.py)."""
-    if args.intx_engine != "betabinom":
-        parser.error("--feature termini supports the betabinom engine only")
+    if args.termini_engine == "dexseq" and args.replicates != "pseudo":
+        parser.error("--termini_engine dexseq applies to --replicates pseudo")
     n_inputs = sum(bool(x) for x in (args.site_counts, args.site_sparse))
     if n_inputs > 1:
         parser.error("give only one of --site_counts / --site_sparse")
@@ -2399,6 +2399,14 @@ def main():
     rep.add_argument("--site_table", type=str, default=None,
                      help="Termini: LRAA site table (site_id, kind, gene_key, gene_symbol, competing)")
     rep.add_argument("--site_kinds", type=str, default="TSS,PolyA", help="Termini: site kinds to test")
+    rep.add_argument("--termini_engine", choices=["betabinom", "dexseq"], default="betabinom",
+                     help=(
+                         "Termini test. betabinom: per-contrast beta-binomial on pseudo-replicates dealt per pair. "
+                         "dexseq (pseudo-replicates only): LRAA site_usage_dexseq.R's test, all-group DEXSeq fit per "
+                         "seed with a gene screen, then each pair's LRT with the all-group dispersions"
+                     ))
+    rep.add_argument("--dexseq_dispersion_parts", type=int, default=8,
+                     help="Termini dexseq: fixed blocks DEXSeq fits dispersions in (results do not depend on --cpu)")
     rep.add_argument("--min_site_count", type=int, default=10, help="Termini: minimum molecules at a site, all cells")
     rep.add_argument("--min_site_usage", type=float, default=0.1,
                      help="Termini: a site needs this usage in some cell group (with --min_gene_group_count)")
@@ -2416,6 +2424,7 @@ def main():
             args.intx_engine = "betabinom"
         return run_termini(args, parser)
     termini_only = [opt for opt in ("--site_counts", "--site_sparse", "--site_table", "--site_kinds",
+                                    "--termini_engine", "--dexseq_dispersion_parts",
                                     "--min_site_count", "--min_site_usage", "--min_gene_group_count",
                                     "--min_sites_per_gene") if option_given(opt)]
     if termini_only:
