@@ -181,6 +181,22 @@ def main():
             else:
                 check(set(t.contrast) == {"Cluster_0.h1_vs_Cluster_0.h2"} and int(t.stable.sum()) == 0,
                       "--null_split Cluster_0: halves tested, no stable intron")
+    # 7. the driver with cluster-style side names keeps delta_PSI (sides run as sideA / sideB)
+    cl = pd.read_csv(os.path.join(OUT, "labels.tsv"), sep="\t")
+    cl["cell_type"] = cl.cell_type.map({"X": "0", "Y": "1"})
+    cl.to_csv(os.path.join(OUT, "labels_num.tsv"), sep="\t", index=False)
+    dcmd = [PY, DRIVER, "--cell_labels", os.path.join(OUT, "labels_num.tsv"), "--barcode_col", "cell_barcode",
+            "--label_col", "cell_type", "--group1", "Cluster_0=0", "--group2", "1=1", "--min_abs_dpsi", "0.2",
+            "--source_col", "junction_table", "--source", os.path.join(OUT, "junctions.tsv.gz"),
+            "--output_dir", os.path.join(OUT, "driver_names"), "--jobs", "2",
+            "--", "--genome_fa", os.path.join(OUT, "genome.fa"), "--barcode_tag", "CB",
+            "--min_cells_per_pseudobulk", "10", "--cpu", "1"]
+    rc = subprocess.call(dcmd, stdout=open(os.path.join(OUT, "driver_names.log"), "w"), stderr=subprocess.STDOUT)
+    check(rc == 0, "driver with names Cluster_0 / 1 exits 0")
+    t = pd.read_csv(os.path.join(OUT, "driver_names", "stability.all.tsv"), sep="\t").set_index("intron_id")
+    check(t["delta_PSI_s1"].notna().all(), "driver, names Cluster_0 / 1: delta_PSI present")
+    check(all(bool(t.loc[intron_id(n), "stable"]) for n in ("A1", "A2")),
+          "driver, names Cluster_0 / 1: A1, A2 stable with --min_abs_dpsi 0.2")
     print("ALL SC STABILITY TESTS PASSED")
 
 

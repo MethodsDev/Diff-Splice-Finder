@@ -40,7 +40,8 @@ Example:
 Everything after "--" goes to DSF.py unchanged.
 
 Outputs in --output_dir:
-    seed<N>/samples.tsv, seed<N>/cell_groups.tsv   the split given to DSF
+    seed<N>/samples.tsv, seed<N>/cell_groups.tsv   the split given to DSF (sides named sideA = --group1,
+                                                   sideB = --group2)
     seed<N>/dsf/                                   DSF's own output for that seed
     stability.all.tsv               one row per (cell_group, intron_id) tested under any seed
     stability.stable_introns.tsv    the stable rows
@@ -144,6 +145,9 @@ def main(argv=None):
           f"seeds {a.first_seed}..{a.first_seed + a.n_seeds - 1}{' (shuffled labels)' if a.shuffle else ''}", file=sys.stderr)
 
     seeds = list(range(a.first_seed, a.first_seed + a.n_seeds))
+    # DSF runs each seed with the sides named sideA / sideB: its contrast naming (make_names, the '_vs_' split behind
+    # delta_PSI) does not survive names with '_' or a leading digit (Cluster_0, 0)
+    cells = {"sideA": cells[n1], "sideB": cells[n2]}
     try:
         _, summ = run_contrast(cells, a.output_dir, a.n_pseudoreps, seeds, a.shuffle, a.source_col,
                                os.path.abspath(a.source), lambda d, c: run_seed(d, c, dsf_args, a.dsf),

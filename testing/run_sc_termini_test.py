@@ -151,7 +151,7 @@ def main():
             check(os.path.exists(f"{pre}.{suf}"), f"{kind}: termini.{kind}.{suf} written")
         pw = read_pw(out, "termini", kind)
         check(all(c in pw.columns for c in PAIRWISE_COLS), f"{kind}: pairwise has the event-caller columns")
-        check(all(c in pw.columns for c in ["p_seed1", "padj_seed5", "n_seeds_sig", "n_seeds_tested", "stable",
+        check(all(c in pw.columns for c in ["p_seed1", "padj_seed5", "delta_seed3", "n_seeds_sig", "n_seeds_tested", "stable",
                                             "tarone_testable"]), f"{kind}: per-seed and filter columns present")
         genes = pd.read_csv(f"{pre}.genes.tsv", sep="\t")
         check(list(genes.columns) == ["gene_key", "gene_symbol", "n_seeds_significant", "median_q"],
@@ -202,6 +202,14 @@ def main():
     pw = read_pw(out, "termini", "TSS")
     check(set(zip(pw.cluster_A, pw.cluster_B)) == {("X", "Y")}, "--contrast X,Y tests only X vs Y")
     check(not os.path.exists(os.path.join(out, "termini.PolyA.pairwise.tsv.gz")), "--site_kinds TSS writes TSS only")
+    full = read_pw(os.path.join(OUT, "pseudo"), "termini", "TSS")
+    full = full[(full.cluster_A == "X") & (full.cluster_B == "Y")].reset_index(drop=True)
+    pcols = [c for c in pw.columns if c.startswith(("p_seed", "padj_seed", "delta_seed"))]
+    check(pw[pcols].reset_index(drop=True).equals(full[pcols]), "a pair is dealt the same alone and under all pairs")
+    sh = read_pw(os.path.join(OUT, "pseudo"), "termini_shuffled", "TSS")
+    r = sh[(sh.site_id == "TSS:chrT:1000:+") & (sh.cluster_A == "X") & (sh.cluster_B == "Y")].iloc[0]
+    check(abs(r.delta_seed1) < 0.2 < abs(r.delta_usage),
+          f"shuffled twins gate on their own delta (seed 1 {r.delta_seed1:.2f}; real {r.delta_usage:.2f})")
 
     # 4. donors
     rows = []

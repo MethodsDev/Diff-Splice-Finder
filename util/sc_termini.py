@@ -28,8 +28,10 @@ Per contrast, as DSF does for introns: the alternative-observed filter (D - Y >=
 (label-blind; sites with gene molecules on both sides), and Benjamini-Hochberg within the contrast.
 
 --replicates pseudo (one specimen): for each contrast (a pair of cell groups) and each seed, the cells of each
-side are dealt at random into --n_pseudoreps pseudo-replicates (numpy Generator(1000 * (contrast index + 1) + seed));
-a site is stable when padj < --fdr_threshold and |delta usage| >= --min_abs_delta in >= --min_stable_seeds seeds.
+side are dealt at random into --n_pseudoreps pseudo-replicates (numpy Generator seeded by a hash of 'A|B|seed', so a pair
+is dealt the same way alone or among other contrasts);
+a site is stable when padj < --fdr_threshold and |delta usage| >= --min_abs_delta in >= --min_stable_seeds seeds
+(each seed's own delta: for shuffled twins, between the shuffled sides).
   --shuffle_control  adds a shuffled-label twin of every contrast (the two sides' cells pooled and dealt back at
                      random keeping the sizes, a new permutation per seed), written with prefix termini_shuffled.
   --null_split G,..  null-split control run: each named group halved at random (--null_split_seed, input cell
@@ -39,7 +41,7 @@ Outputs, per site kind K, in the layout LRAA's annotate_site_usage_events.py --d
                                   cluster_B, pvalue (seed 1), padj (the --min_stable_seeds-th smallest per-seed padj,
                                   so padj < FDR <=> significant in enough seeds), reads_A, gene_reads_A, usage_A,
                                   reads_B, gene_reads_B, usage_B, delta_usage (= usage_B - usage_A), tarone_testable,
-                                  p_seed<N>, padj_seed<N>, n_seeds_tested, n_seeds_sig, stable
+                                  p_seed<N>, padj_seed<N>, delta_seed<N>, n_seeds_tested, n_seeds_sig, stable
   termini.K.genes.tsv             gene_key, gene_symbol, n_seeds_significant (max over its rows), median_q (NA)
   termini.K.sites.tsv             site_id, n_seeds_confirmed (max n_seeds_sig over contrasts)
   termini.K.cluster_usage.tsv.gz  site_id, gene_key, cluster, reads, gene_reads, usage (cell-group pseudobulk)
@@ -52,6 +54,7 @@ termini.K.cluster_usage.tsv.gz; delta_usage = usage_group1 - usage_group2 (DSF's
 """
 
 import gzip
+import hashlib
 import logging
 import os
 import sys
@@ -265,6 +268,50 @@ def cluster_usage_table(sites, groups, cc, gt):
 # ----------------------------------------------------------------------------------------------- pseudo-replicates
 
 
+def pair_seed(a, b, seed):
+    """RNG seed of one contrast and seed: a stable hash of 'A|B|seed', so a pair is dealt the same way whether it
+    is run alone or among other contrasts."""
+    return int.from_bytes(hashlib.sha256(f"{a}|{b}|{seed}".encode()).digest()[:8], "little")
+
+
+def side_usage(y, d, k):
+    """Per-seed usage of sides A (first k replicate columns) and B from replicate pseudobulks."""
+    yA, dA, yB, dB = y[:, :k].sum(1), d[:, :k].sum(1), y[:, k:].sum(1), d[:, k:].sum(1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(dA > 0, yA / dA, np.nan), np.where(dB > 0, yB / dB, np.nan)
+
+
+def assemble_pair(A, B, sites, cc, gt, gi, P, Q, DELTA, tested, testable, seeds, a):
+    """One contrast's rows: usage from the cell-group pseudobulks, per-seed p / padj / delta, and the stability call
+    (padj < FDR and |that seed's delta| >= --min_abs_delta in >= --min_stable_seeds seeds)."""
+    iA, iB = gi[A], gi[B]
+    rA, gA, rB, gB = cc[:, iA], gt[:, iA], cc[:, iB], gt[:, iB]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        uA = np.where(gA > 0, rA / gA, np.nan)
+        uB = np.where(gB > 0, rB / gB, np.nan)
+    d = pd.DataFrame(dict(gene_key=sites.gene_key.values, site_id=sites.site_id.values, cluster_A=A, cluster_B=B,
+                          pvalue=P[0], reads_A=rA, gene_reads_A=gA, usage_A=uA, reads_B=rB, gene_reads_B=gB,
+                          usage_B=uB, delta_usage=uB - uA, tarone_testable=testable))
+    nsig = np.zeros(len(d), int)
+    for si, seed in enumerate(seeds):
+        d[f"p_seed{seed}"] = P[si]
+        d[f"padj_seed{seed}"] = Q[si]
+        d[f"delta_seed{seed}"] = DELTA[si]
+        nsig += ((Q[si] < a.fdr_threshold) & (np.abs(DELTA[si]) >= a.min_abs_delta)).astype(int)
+    d["n_seeds_tested"] = tested.sum(0)
+    d["n_seeds_sig"] = nsig
+    d["padj"] = np.sort(np.nan_to_num(Q, nan=1.0), axis=0)[a.min_stable_seeds - 1]
+    d["stable"] = nsig >= a.min_stable_seeds
+    return d[tested.any(0)]
+
+
+def finish_pairs(rows):
+    lead = ["gene_key", "site_id", "cluster_A", "cluster_B", "pvalue", "padj"]
+    out = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=lead + ["n_seeds_sig", "stable"])
+    # the event-caller columns first
+    return out[lead + [c for c in out.columns if c not in lead]]
+
+
 def pseudo_contrasts(M, sites, labels, groups, pairs, a, shuffle):
     """All contrasts of one site kind over seeds -> (pairwise rows, per-contrast summary rows)."""
     gk = sites.gene_key.values
@@ -273,7 +320,7 @@ def pseudo_contrasts(M, sites, labels, groups, pairs, a, shuffle):
     gi = {g: i for i, g in enumerate(groups)}
     seeds = list(range(a.first_seed, a.first_seed + a.n_seeds))
     rows, summ = [], []
-    for pi, (A, B) in enumerate(pairs):
+    for A, B in pairs:
         iA, iB = gi[A], gi[B]
         pool_y = cc[:, iA] + cc[:, iB]
         pool_o = (gt[:, iA] + gt[:, iB]) - pool_y
@@ -282,9 +329,10 @@ def pseudo_contrasts(M, sites, labels, groups, pairs, a, shuffle):
         nA = int((labels[pair_cells] == A).sum())
         P = np.full((len(seeds), len(sites)), np.nan)
         Q = np.full_like(P, np.nan)
+        DELTA = np.full_like(P, np.nan)
         tested = np.zeros_like(P, bool)
         for si, seed in enumerate(seeds):
-            rng = np.random.default_rng(1000 * (pi + 1) + seed)
+            rng = np.random.default_rng(pair_seed(A, B, seed))
             lab = labels[pair_cells].astype(object).copy()
             if shuffle:
                 perm = rng.permutation(len(pair_cells))
@@ -300,6 +348,8 @@ def pseudo_contrasts(M, sites, labels, groups, pairs, a, shuffle):
             full[pair_cells] = rep
             pb = pseudobulk(M, full, cols)
             pgt = gene_tot(pb, gk)
+            uA_s, uB_s = side_usage(pb, pgt, a.n_pseudoreps)
+            DELTA[si] = uB_s - uA_s           # this seed's own delta (shuffled twins: of the shuffled sides)
             t = testable & other_observed(pb, pgt, a) & (pgt.sum(1) > 0)
             ti = np.where(t)[0]
             if len(ti):
@@ -310,34 +360,13 @@ def pseudo_contrasts(M, sites, labels, groups, pairs, a, shuffle):
                 ok = ~np.isnan(P[si, ti])
                 Q[si, ti[ok]] = bh(P[si, ti[ok]])
                 tested[si, ti[ok]] = True
-        rA, gA, rB, gB = cc[:, iA], gt[:, iA], cc[:, iB], gt[:, iB]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            uA = np.where(gA > 0, rA / gA, np.nan)
-            uB = np.where(gB > 0, rB / gB, np.nan)
-        d = pd.DataFrame(dict(gene_key=gk, site_id=sites.site_id.values, cluster_A=A, cluster_B=B, pvalue=P[0],
-                              reads_A=rA, gene_reads_A=gA, usage_A=uA, reads_B=rB, gene_reads_B=gB, usage_B=uB,
-                              delta_usage=uB - uA, tarone_testable=testable))
-        big = np.abs(d.delta_usage.values) >= a.min_abs_delta
-        nsig = np.zeros(len(d), int)
-        for si, seed in enumerate(seeds):
-            d[f"p_seed{seed}"] = P[si]
-            d[f"padj_seed{seed}"] = Q[si]
-            nsig += ((Q[si] < a.fdr_threshold) & big).astype(int)
-        d["n_seeds_tested"] = tested.sum(0)
-        d["n_seeds_sig"] = nsig
-        d["padj"] = np.sort(np.nan_to_num(Q, nan=1.0), axis=0)[a.min_stable_seeds - 1]
-        d["stable"] = nsig >= a.min_stable_seeds
-        d = d[tested.any(0)]
+        d = assemble_pair(A, B, sites, cc, gt, gi, P, Q, DELTA, tested, testable, seeds, a)
         rows.append(d)
         summ.append(dict(cluster_A=A, cluster_B=B, testable=int(testable.sum()), tested_seed1=int(tested[0].sum()),
                          stable=int(d.stable.sum())))
         logger.info(f"pair {A} vs {B}: testable {testable.sum()}, tested (seed {seeds[0]}) {tested[0].sum()}, "
                     f"stable {int(d.stable.sum())}")
-    lead = ["gene_key", "site_id", "cluster_A", "cluster_B", "pvalue", "padj"]
-    out = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=lead + ["n_seeds_sig", "stable"])
-    # the event-caller columns first
-    out = out[lead + [c for c in out.columns if c not in lead]]
-    return out, pd.DataFrame(summ), cc, gt
+    return finish_pairs(rows), pd.DataFrame(summ), cc, gt
 
 
 def write_pseudo(prefix, kind, out, summ, sites, groups, cc, gt):
