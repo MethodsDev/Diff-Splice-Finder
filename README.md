@@ -798,6 +798,10 @@ Two options restrict and stratify the tests.
 
 This option works in every mode.
 
+The alternative-observed filter (`--min_other_depth`, `--min_other_samples`, `--min_other_total`) and the
+Tarone testability filter (`--testable_filter`) apply in single-cell mode too, with their bulk defaults, on
+the pseudobulks of each cell group.
+
 ### Example
 
 ```bash

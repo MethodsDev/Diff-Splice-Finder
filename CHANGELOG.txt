@@ -4,6 +4,30 @@ Diff-Splice-Finder release history
 Versions follow the Docker image tags (Docker/VERSION.txt); DSF.py --version reports the same number.
 Git tags are v<version>.
 
+0.0.11 (2026-12-26)
+-------------------
+Single-cell / single-nucleus mode and within-specimen stability testing. Bulk results are
+unchanged: the bulk test outputs are byte-identical to 0.0.10.
+
+- --single_cell: UMI-collapsed molecules per (sample, barcode, UMI, intron), pseudobulked per
+  sample x cell group (--cell_groups), each cell group analysed separately with samples as
+  replicates. Label-free single-cell filter defaults; see README, "Single-cell / single-nucleus
+  mode". Options --barcode_tag, --umi_tag, --sc_read_strand, --min_cells_per_pseudobulk,
+  --min_competitor_count, --sc_groups, --sc_retention, --require_annotated_end,
+  --test_novel_only. A cell group that fails is skipped instead of aborting the run.
+- Beta-binomial interaction engine (--intx_engine betabinom; the single-cell default, also
+  usable in bulk interaction mode): penalised beta-binomial GLM per intron, likelihood-ratio
+  test; --bb_alternative, --bb_min_samples.
+- --fdr_strata: Benjamini-Hochberg within a priori strata (unstratified FDR kept as
+  FDR_unstratified); works in every mode.
+- util/sc_pseudoreplicate_stability.py: for one specimen without biological replicates,
+  deals each side's cells into pseudo-replicates, runs --single_cell, repeats over seeds and
+  calls an intron stable when significant in most seeds; --shuffle gives a label-permuted null.
+- The alternative-observed and Tarone testability filters apply in single-cell mode as well.
+- dsf_run_info.json is also written by single-cell runs.
+- Tests: make test-sc, test-sc-stability, test-bulk-regression.
+- WDL/count_introns.wdl uses image 0.0.11.
+
 0.0.10 (2026-12-09)
 -------------------
 Faster BAM intron counting; output matrices are byte-identical to 0.0.9. No changes to the
