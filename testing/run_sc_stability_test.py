@@ -12,7 +12,9 @@ Checks:
      --shuffle keeps the side sizes and changes with the seed;
   2. X vs Y: A1 and A2 are stable (significant under >= 4 of 5 seeds), B1 and B2 are not;
   3. the same contrast with --shuffle gives no stable intron;
-  4. a rerun reuses the per-seed DSF results and reproduces the stability table.
+  4. a rerun reuses the per-seed DSF results and reproduces the stability table;
+  5. the built-in mode (DSF.py --single_cell --replicates pseudo, same seeds) gives the same stability table as
+     the driver, and its --shuffle_control twin gives no stable intron.
 """
 import gzip
 import os
@@ -130,6 +132,29 @@ def main():
     before = open(os.path.join(OUT, "real", "stability.all.tsv")).read()
     run(os.path.join(OUT, "real"))
     check(open(os.path.join(OUT, "real", "stability.all.tsv")).read() == before, "rerun reproduces the stability table")
+    # 5. built-in pseudo-replicate mode: same splits (seeds 1-5), same per-seed DSF runs
+    lab = pd.read_csv(os.path.join(OUT, "labels.tsv"), sep="\t")
+    pd.DataFrame(dict(sample_id="spec", barcode=lab.cell_barcode, cell_group=lab.cell_type.map({"X": "Xt", "Y": "Yt"}))
+                 ).to_csv(os.path.join(OUT, "builtin_cell_groups.tsv"), sep="\t", index=False)
+    pd.DataFrame([dict(sample_id="spec", junction_table=os.path.join(OUT, "junctions.tsv.gz"))]).to_csv(
+        os.path.join(OUT, "builtin_samples.tsv"), sep="\t", index=False)
+    bdir = os.path.join(OUT, "builtin")
+    cmd = [PY, os.path.join(ROOT, "DSF.py"), "--single_cell", "--replicates", "pseudo",
+           "--samples", os.path.join(OUT, "builtin_samples.tsv"), "--cell_groups", os.path.join(OUT, "builtin_cell_groups.tsv"),
+           "--contrast", "Xt,Yt", "--shuffle_control", "--output_dir", bdir, "--genome_fa", os.path.join(OUT, "genome.fa"),
+           "--barcode_tag", "CB", "--min_cells_per_pseudobulk", "10", "--cpu", "1"]
+    rc = subprocess.call(cmd, stdout=open(bdir + ".log", "w"), stderr=subprocess.STDOUT)
+    check(rc == 0, f"DSF.py --single_cell --replicates pseudo exits 0 (log {bdir}.log)")
+    built = pd.read_csv(os.path.join(bdir, "stability.all.tsv"), sep="\t")
+    check(set(built.control) == {"none", "shuffled"} and set(built.contrast) == {"Xt_vs_Yt"},
+          "built-in: contrast and control columns")
+    b_real = built[built.control == "none"].drop(columns=["contrast", "control"]).reset_index(drop=True)
+    drv = pd.read_csv(os.path.join(OUT, "real", "stability.all.tsv"), sep="\t")
+    check(list(b_real.columns) == list(drv.columns) and b_real.equals(drv),
+          "built-in stability table equals the driver's (same seeds)")
+    check(int(built[built.control == "shuffled"].stable.sum()) == 0, "built-in --shuffle_control: no stable intron")
+    check(os.path.exists(os.path.join(bdir, "contrasts", "Xt_vs_Yt", "seed1", "dsf", "sc_results.all.tsv")),
+          "built-in: per-contrast seed layout contrasts/<A>_vs_<B>/seed<N>/dsf/")
     print("ALL SC STABILITY TESTS PASSED")
 
 

@@ -333,10 +333,9 @@ def pseudo_contrasts(M, sites, labels, groups, pairs, a, shuffle):
                          stable=int(d.stable.sum())))
         logger.info(f"pair {A} vs {B}: testable {testable.sum()}, tested (seed {seeds[0]}) {tested[0].sum()}, "
                     f"stable {int(d.stable.sum())}")
-    cols = list(rows[0].columns) if rows else []
-    out = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=cols)
-    # LRAA reads pvalue, padj first among the test columns
     lead = ["gene_key", "site_id", "cluster_A", "cluster_B", "pvalue", "padj"]
+    out = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=lead + ["n_seeds_sig", "stable"])
+    # the event-caller columns first
     out = out[lead + [c for c in out.columns if c not in lead]]
     return out, pd.DataFrame(summ), cc, gt
 
