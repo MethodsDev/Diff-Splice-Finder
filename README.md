@@ -780,6 +780,28 @@ python3 DSF.py --single_cell \
     --min_cells_per_pseudobulk 50 --min_competitor_count 3 --cpu 8
 ```
 
+### Within-specimen contrasts (one donor)
+
+With one donor there are no biological replicates. `util/sc_pseudoreplicate_stability.py`
+compares two sets of cells within the specimen (for example two cell types, or two sets
+of clusters): it deals each side's cells at random into pseudo-replicates, runs
+`--single_cell` on them, repeats this over several seeds, and reports an intron as
+stable when it is called under most seeds. `--shuffle` gives the matching null control.
+
+```bash
+util/sc_pseudoreplicate_stability.py \
+    --cell_labels clusters.tsv --barcode_col cell_barcode --label_col cluster \
+    --group1 memCD4=0,5 --group2 naiveCD4=3,7 \
+    --source_col junction_table --source sample.junctions.tsv.gz \
+    --n_pseudoreps 3 --n_seeds 5 --min_stable_seeds 4 --min_abs_dpsi 0.2 \
+    --output_dir out/memCD4_vs_naiveCD4 \
+    -- --genome_fa genome.fa --gtf genes.gtf --barcode_tag CB --umi_tag XM
+```
+
+Pseudo-replicates measure cell-to-cell sampling noise only, so the p-values rank
+introns within this specimen; they are not population-level inference. See
+[docs/SINGLE_CELL_TRANSCRIPTOMICS.md](docs/SINGLE_CELL_TRANSCRIPTOMICS.md).
+
 ### Outputs
 
 * `sc_results.all.tsv` and `sc_results.significant_introns.tsv` (all cell groups, with a `cell_group` column).
@@ -809,6 +831,7 @@ This runs a quick test (~1-2 minutes) using a small dataset (550 introns). It va
 ### Single-cell and bulk regression tests
 ```bash
 make test-sc                # synthetic UMI fixture: counts, site components, retention, BAM = read table
+make test-sc-stability      # within-specimen pseudo-replicates over seeds: split, stable calls, shuffled null
 make test-bulk-regression   # bulk tests, compared with the pre-single-cell master snapshot (testing/expected_bulk/)
 ```
 

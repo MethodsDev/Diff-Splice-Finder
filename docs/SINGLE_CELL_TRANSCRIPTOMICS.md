@@ -20,8 +20,12 @@ mode for that purpose. It must not be interpreted as population-level inference.
 
 The donor pseudobulk route is now implemented as `--single_cell`, with
 molecule (UMI) counting, cell-group pseudobulks and a beta-binomial engine; see
-[SINGLE_CELL_UMI_MODE.md](SINGLE_CELL_UMI_MODE.md). The single-donor
-micro-pseudobulk mode below remains a proposal.
+[SINGLE_CELL_UMI_MODE.md](SINGLE_CELL_UMI_MODE.md). For one donor,
+`util/sc_pseudoreplicate_stability.py` runs a within-specimen contrast on random
+cell pseudo-replicates, repeated over seeds, and reports how often each intron is
+called (section "Implemented: pseudo-replicates with seed stability" below). The
+rest of the micro-pseudobulk workflow below, including its validation gate,
+remains a proposal.
 
 ## What Can Be Reused
 
@@ -205,6 +209,33 @@ Report sign agreement, effect-size variation, rank stability, and the fraction
 of partitions in which an event passes coverage and significance criteria. The
 repeated partitions reuse cells, so their p-values are dependent and must not be
 combined as independent evidence.
+
+### Implemented: pseudo-replicates with seed stability
+
+`util/sc_pseudoreplicate_stability.py` implements the repeated-partition part of
+this workflow on top of `--single_cell`:
+
+1. The two sides of the contrast are sets of cell labels (cell types or
+   clusters) from one specimen.
+2. Each side's cells are dealt at random into `--n_pseudoreps` disjoint
+   pseudo-replicates of near-equal size (default 3). Each becomes a DSF sample;
+   all cells sit in one cell group.
+3. `DSF.py --single_cell` runs on the split, with the beta-binomial engine by
+   default.
+4. Steps 2-3 are repeated for `--n_seeds` seeds (default 5). An intron is
+   *stable* when DSF calls it significant (and, optionally, |delta PSI| >=
+   `--min_abs_dpsi`) under at least `--min_stable_seeds` of them (default 4).
+5. `--shuffle` permutes the side labels over the pooled cells (sizes kept) before
+   each split, as a null control run next to the real contrast.
+
+The per-seed p-values are not combined: the partitions reuse the same cells, so
+they are dependent. The seed count is a stability measure, and the p-values stay
+exploratory, donor-conditional statistics, as described below.
+
+Outputs: `seed<N>/` (the split and DSF's output for that seed),
+`stability.all.tsv` (per intron: PValue, FDR, delta PSI and call under each
+seed; `n_seeds_significant`, `median_FDR`, `median_delta_PSI`, `stable`),
+`stability.stable_introns.tsv` and `stability.summary.tsv`.
 
 ### Interpretation of edgeR results
 
