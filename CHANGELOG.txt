@@ -4,8 +4,8 @@ Diff-Splice-Finder release history
 Versions follow the Docker image tags (Docker/VERSION.txt); DSF.py --version reports the same number.
 Git tags are v<version>.
 
-Unreleased
-----------
+0.1.0 (2026-12-26)
+------------------
 Two replicate designs (donors, pseudo-replicates) for two feature types (introns, termini).
 Bulk mode and the existing single-cell defaults are unchanged.
 
