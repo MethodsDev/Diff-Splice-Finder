@@ -920,6 +920,21 @@ DSF does not count read ends: the site molecule counts come from LRAA. Either in
 `gene_key`, `gene_symbol` and `competing`. Matrix rows are matched to it by site id. `--cell_groups`, when
 given, overrides the cell groups in `PREFIX.barcodes.tsv.gz`.
 
+The same test applies to LRAA's other feature-usage kinds, which come as the same combined counts plus a
+feature table (`util/sc/site_usage/feature_counts_from_sparse_matrix.py`): `SplicePattern` (splice patterns
+competing within a gene) and `IsoformTermini` (TSS / PolyA combinations competing within a splice pattern, the
+pattern being their `gene_key`). Give the kind's prefix and name it in `--site_kinds`; `PREFIX.features.tsv` is
+the default site table when there is no `PREFIX.sites.tsv`:
+
+```bash
+python3 DSF.py --feature termini --replicates pseudo --termini_engine dexseq \
+  --site_counts PBMCs.SplicePattern --site_kinds SplicePattern --contrast all --shuffle_control --output_dir sp_out
+```
+
+These counts are fractional (EM shares of reads). The site filter uses them as they are; replicate pseudobulks
+are rounded to whole reads before the test (DEXSeq rounds them the same way, and the beta-binomial engine
+rounds them too). `--site_sparse` carries TSS and PolyA only.
+
 For each site, `Y` is the site's molecules and `D` is the molecules of its gene (`gene_key`) at the gene's
 tested sites. The beta-binomial engine tests `Y` out of `D` with the cell group (pseudo) or the sample group
 (donors) as the factor. The site filter runs once per site kind (`--site_kinds`, default `TSS,PolyA`) on the

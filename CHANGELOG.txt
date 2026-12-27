@@ -4,6 +4,16 @@ Diff-Splice-Finder release history
 Versions follow the Docker image tags (Docker/VERSION.txt); DSF.py --version reports the same number.
 Git tags are v<version>.
 
+Unreleased
+----------
+- --feature termini tests any LRAA feature-usage kind given as combined counts plus a feature
+  table (feature_counts_from_sparse_matrix.py): --site_kinds SplicePattern / IsoformTermini,
+  PREFIX.features.tsv as the default site table when PREFIX.sites.tsv is absent. Fractional
+  (EM) counts are accepted: the site filter uses them as they are, replicate pseudobulks are
+  rounded (DEXSeq engine: in R, as site_usage_dexseq.R does; beta-binomial engine: before the test).
+- Gene totals are summed site by site, as R's rowsum in site_usage_dexseq.R, so the site filter
+  keeps exactly LRAA's features at the 20-read / 0.1-usage thresholds with fractional counts.
+
 0.1.0 (2026-12-26)
 ------------------
 Two replicate designs (donors, pseudo-replicates) for two feature types (introns, termini).

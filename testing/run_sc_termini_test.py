@@ -21,7 +21,12 @@ Checks:
   4. donors: 3 case + 3 control samples, cell groups T and B; GT1 differs between case and control in T only:
      significant in T, not in B; GT2 never;
   5. --termini_engine dexseq (skipped without the DEXSeq R package), on the same design plus 60 overdispersed
-     background genes: GT1 / GP1 sites stable in X vs Y, equal-usage genes not, shuffled twins 0 stable.
+     background genes: GT1 / GP1 sites stable in X vs Y, equal-usage genes not, shuffled twins 0 stable;
+     then the same counts as an LRAA feature kind (SplicePattern) with fractional EM-style counts: the counts reach R
+     as real values and GT1 is still stable in X vs Y, not in Y vs Z.
+  6. another feature kind (the TSS rows relabelled SplicePattern, fractional counts, feature table
+     PREFIX.features.tsv found without --site_table), beta-binomial engine: GT1 stable in X vs Y, GT2 never;
+     a --site_kinds value absent from the table is an error.
 """
 import gzip
 import os
@@ -106,6 +111,24 @@ def write_combined(prefix, M, barcodes, groups, sites=None):
     with gzip.open(prefix + ".barcodes.tsv.gz", "wt") as fh:
         fh.writelines(f"{b}\t{g}\n" for b, g in zip(barcodes, groups))
     site_table(prefix + ".sites.tsv", sites)
+
+
+def as_feature_kind(prefix, M, barcodes, groups, sites, kind="SplicePattern"):
+    """LRAA feature_counts_from_sparse_matrix.py layout: fractional counts (each molecule 0.9 or 1.1 cell-units,
+    as EM shares are) and PREFIX.features.tsv (no PREFIX.sites.tsv) with the TSS rows relabelled as kind."""
+    m = sp.coo_matrix(M)
+    rng = np.random.default_rng(3)
+    vals = m.data * rng.choice([0.9, 1.1], size=m.nnz)
+    with gzip.open(prefix + ".site_counts.mtx.gz", "wt") as fh:
+        fh.write("%%MatrixMarket matrix coordinate real general\n")
+        fh.write(f"{M.shape[0]} {M.shape[1]} {m.nnz}\n")
+        for r, c, v in zip(m.row + 1, m.col + 1, vals):
+            fh.write(f"{r} {c} {v:.6f}\n")
+    with gzip.open(prefix + ".sites.tsv.gz", "wt") as fh:
+        fh.writelines(x[0] + "\n" for x in sites)
+    with gzip.open(prefix + ".barcodes.tsv.gz", "wt") as fh:
+        fh.writelines(f"{b}\t{g}\n" for b, g in zip(barcodes, groups))
+    site_table(prefix + ".features.tsv", [(x[0], kind if x[1] == "TSS" else x[1], x[2], x[3]) for x in sites])
 
 
 def write_sparse(prefix, M, barcodes):
@@ -240,6 +263,20 @@ def main():
     r = gt1[(gt1.cell_group == "T") & (gt1.site_id == "TSS:chrT:1000:+")].iloc[0]
     check(r.delta_usage > 0.3 and abs(r.delta_usage - (r.usage_group1 - r.usage_group2)) < 1e-12,
           f"donors: delta_usage = case - control ({r.delta_usage:.2f})")
+    # 6. another LRAA feature kind, fractional counts, beta-binomial engine
+    fk = os.path.join(OUT, "spec_fk")
+    as_feature_kind(fk, M, barcodes, groups, SITES)
+    out = dsf("feature_kind", "--replicates", "pseudo", "--site_counts", fk, "--site_kinds", "SplicePattern")
+    pw = read_pw(out, "termini", "SplicePattern")
+    st = set(zip(pw.site_id[pw.stable], pw.cluster_A[pw.stable], pw.cluster_B[pw.stable]))
+    check(("TSS:chrT:1000:+", "X", "Y") in st and ("TSS:chrT:1000:+", "Y", "Z") not in st,
+          "SplicePattern kind (fractional counts): GT1 stable in X vs Y, not in Y vs Z")
+    check(not any(x in NULL_SITES for x, _, _ in st), "SplicePattern kind: GT2 never stable")
+    rc = subprocess.call([PY, DSF, "--feature", "termini", "--replicates", "pseudo", "--site_counts", fk, "--site_kinds",
+                          "IsoformTermini", "--output_dir", os.path.join(OUT, "absent_kind")],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check(rc != 0, "a --site_kinds value absent from the feature table is an error")
+
     # 5. DEXSeq engine
     if subprocess.call(["Rscript", "-e", "suppressPackageStartupMessages(library(DEXSeq))"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
@@ -278,6 +315,16 @@ def main():
             check(not any(x in NULL_SITES for x, _, _ in st), f"dexseq {kind}: equal-usage genes not stable")
             sh = read_pw(out, "termini_shuffled", kind)
             check(len(sh) > 0 and int(sh.stable.sum()) == 0, f"dexseq {kind}: shuffled twins 0 stable ({len(sh)} rows)")
+        fk_dx = os.path.join(OUT, "spec_fk_dx")
+        as_feature_kind(fk_dx, Mdx, barcodes, groups, sites_dx)
+        out = dsf("dexseq_fk", "--replicates", "pseudo", "--site_counts", fk_dx, "--site_kinds", "SplicePattern",
+                  "--termini_engine", "dexseq", "--contrast", "X,Y;Y,Z")
+        with open(os.path.join(out, "workdir", "dexseq.SplicePattern", "counts.mtx")) as fh:
+            check("real" in fh.readline(), "dexseq SplicePattern: fractional counts reach R as real values")
+        pw = read_pw(out, "termini", "SplicePattern")
+        st = set(zip(pw.site_id[pw.stable], pw.cluster_A[pw.stable], pw.cluster_B[pw.stable]))
+        check(("TSS:chrT:1000:+", "X", "Y") in st and ("TSS:chrT:1000:+", "Y", "Z") not in st,
+              "dexseq SplicePattern (fractional): GT1 stable in X vs Y, not in Y vs Z")
     print("[sc-termini] all checks passed")
 
 

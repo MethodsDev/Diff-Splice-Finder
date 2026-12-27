@@ -26,7 +26,8 @@ cell pseudo-replicates, repeated over seeds, and reports how often each feature 
 called (section "Implemented: pseudo-replicates with seed stability" below).
 `util/sc_pseudoreplicate_stability.py` remains as a driver for one intron contrast
 whose sides are sets of labels. Both replicate designs also apply to termini
-(TSS and PolyA site usage, `--feature termini`) from LRAA's per-cell site counts;
+(TSS and PolyA site usage, `--feature termini`) from LRAA's per-cell site counts,
+and to LRAA's splice-pattern and isoform-termini usage (`--site_kinds SplicePattern` / `IsoformTermini`);
 see the README section "Pseudo-replicates and termini". The rest of the
 micro-pseudobulk workflow below, including its validation gate, remains a
 proposal.
