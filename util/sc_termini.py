@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
 Termini (TSS / PolyA site) usage between cell groups: DSF.py --feature termini.
+The same machinery tests any LRAA feature-usage kind given as per-cell counts plus a feature table, e.g. the
+splice-pattern and isoform-termini features of LRAA util/sc/site_usage/feature_counts_from_sparse_matrix.py
+(--site_counts PREFIX.SplicePattern --site_table PREFIX.SplicePattern.features.tsv --site_kinds SplicePattern):
+each feature is a "site" and its gene_key the group it competes in (a gene, or a splice pattern for IsoformTermini).
 
 DSF does not count read ends. The input is LRAA's per-cell site molecule counts and its site table:
 
@@ -8,11 +12,14 @@ DSF does not count read ends. The input is LRAA's per-cell site molecule counts 
                            PREFIX.site_counts.mtx.gz   sites x cells MatrixMarket (integer molecules)
                            PREFIX.sites.tsv.gz         site ids, one per matrix row
                            PREFIX.barcodes.tsv.gz      barcode <tab> cell group, one per matrix column
-                         and the site table PREFIX.sites.tsv (default --site_table)
+                         and the site table PREFIX.sites.tsv (default --site_table; PREFIX.features.tsv when
+                         there is no PREFIX.sites.tsv). Counts may be fractional (EM-assigned reads): replicate
+                         pseudobulks are rounded before the test, as DEXSeq rounds them.
   --site_sparse PREFIX   LRAA util/sc/site_read_support_to_sparse_matrix.py output: 10x-style
                          PREFIX.TSS-sparseM/ and PREFIX.PolyA-sparseM/ (matrix.mtx.gz features x barcodes,
                          features.tsv.gz = site ids, barcodes.tsv.gz); needs --site_table and --cell_groups
-  --site_table FILE      LRAA site table (prep_site_table.py): site_id, kind (TSS / PolyA), gene_key,
+  --site_table FILE      LRAA site table (prep_site_table.py) or feature table (feature_counts_from_sparse_matrix.py):
+                         site_id, kind (TSS / PolyA / SplicePattern / IsoformTermini ...), gene_key,
                          gene_symbol, competing (True / False), ...
   In donor mode, --samples lists one prefix per sample in a site_counts or site_sparse column instead.
 
@@ -347,7 +354,7 @@ def pseudo_contrasts(M, sites, labels, groups, pairs, a, shuffle):
             full = np.empty(len(labels), dtype=object)
             full[:] = None
             full[pair_cells] = rep
-            pb = pseudobulk(M, full, cols)
+            pb = np.round(pseudobulk(M, full, cols))   # fractional (EM) counts: whole molecules, as DEXSeq rounds
             pgt = gene_tot(pb, gk)
             uA_s, uB_s = side_usage(pb, pgt, a.n_pseudoreps)
             DELTA[si] = uB_s - uA_s           # this seed's own delta (shuffled twins: of the shuffled sides)
@@ -382,7 +389,11 @@ def dexseq_contrasts(M, sites, labels, groups, runs, a, kind):
     wd = os.path.join(a.output_dir, "workdir", f"dexseq.{kind}")
     os.makedirs(wd, exist_ok=True)
     keep = np.where(pd.Series(labels).notna().values)[0]
-    scipy.io.mmwrite(os.path.join(wd, "counts.mtx"), sp.coo_matrix(M[:, keep]), field="integer")
+    Mk = sp.coo_matrix(M[:, keep])
+    integral = bool(np.all(Mk.data == np.round(Mk.data)))
+    # fractional (EM) counts go to R as they are, at full precision: R sums the cells and rounds the pseudobulks
+    scipy.io.mmwrite(os.path.join(wd, "counts.mtx"), Mk, field="integer" if integral else "real",
+                     precision=None if integral else 17)
     sites[["site_id", "gene_key"]].to_csv(os.path.join(wd, "sites.tsv"), sep="\t", index=False)
     pd.DataFrame(dict(barcode=[f"c{i}" for i in keep], group=labels[keep])).to_csv(
         os.path.join(wd, "cells.tsv"), sep="\t", index=False)
@@ -540,7 +551,7 @@ def run_donors(a, M_all, sites_all, cells, kinds):
                 logger.warning(f"{kind} cell group {cg}: contrast groups missing among included samples; skipped")
                 continue
             lab = np.where(inc, samples, None)
-            pb = pseudobulk(M, lab, use)
+            pb = np.round(pseudobulk(M, lab, use))
             pgt = gene_tot(pb, gk)
             sy, sd = pb.sum(1), pgt.sum(1)
             y1, d1 = pb[:, isG1].sum(1), pgt[:, isG1].sum(1)
@@ -591,10 +602,18 @@ def run_donors(a, M_all, sites_all, cells, kinds):
 def run(a):
     """Entry point from DSF.py (arguments already validated there)."""
     os.makedirs(a.output_dir, exist_ok=True)
-    site_table = a.site_table or (f"{a.site_counts}.sites.tsv" if a.site_counts else None)
+    site_table = a.site_table
+    if not site_table and a.site_counts:
+        site_table = f"{a.site_counts}.sites.tsv"
+        if not os.path.exists(site_table) and os.path.exists(f"{a.site_counts}.features.tsv"):
+            site_table = f"{a.site_counts}.features.tsv"
     sites_all = read_site_table(site_table)
     M_all, cells = load_inputs(a, list(sites_all.site_id))
     kinds = [k.strip() for k in a.site_kinds.split(",") if k.strip()]
+    absent = [k for k in kinds if not (sites_all.kind == k).any()]
+    if absent:
+        raise ValueError(f"site table {site_table}: no rows of kind {absent} (kinds present: "
+                         f"{sorted(sites_all.kind.unique())})")
     logger.info(f"termini: {len(sites_all)} sites in the table, {len(cells)} cells with a cell group; "
                 f"kinds {kinds}; replicates: {a.replicates}")
     if a.replicates == "pseudo":

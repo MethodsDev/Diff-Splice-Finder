@@ -1927,8 +1927,10 @@ def run_termini(args, parser):
     if not n_inputs and not args.site_table:
         parser.error("--feature termini with --samples requires --site_table")
     kinds = [k.strip() for k in args.site_kinds.split(",") if k.strip()]
-    if not kinds or set(kinds) - {"TSS", "PolyA"}:
-        parser.error("--site_kinds takes TSS, PolyA or TSS,PolyA")
+    if not kinds:
+        parser.error("--site_kinds is empty")
+    if args.site_sparse and set(kinds) - {"TSS", "PolyA"}:
+        parser.error("--site_sparse input carries TSS and PolyA sites only; other kinds need --site_counts")
     if args.min_abs_delta is None:
         args.min_abs_delta = 0.2
     if args.replicates == "pseudo":
@@ -2398,7 +2400,8 @@ def main():
                      help="Termini: prefix of LRAA's PREFIX.TSS-sparseM/ and PREFIX.PolyA-sparseM/ dirs")
     rep.add_argument("--site_table", type=str, default=None,
                      help="Termini: LRAA site table (site_id, kind, gene_key, gene_symbol, competing)")
-    rep.add_argument("--site_kinds", type=str, default="TSS,PolyA", help="Termini: site kinds to test")
+    rep.add_argument("--site_kinds", type=str, default="TSS,PolyA", help="Termini: site kinds to test (the site table's kind column: TSS, PolyA, or another LRAA "
+                          "feature kind such as SplicePattern / IsoformTermini with its features table)")
     rep.add_argument("--termini_engine", choices=["betabinom", "dexseq"], default="betabinom",
                      help=(
                          "Termini test. betabinom: per-contrast beta-binomial on pseudo-replicates dealt per pair. "
