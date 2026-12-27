@@ -228,7 +228,13 @@ def pseudobulk(M, labels, order):
 
 
 def gene_tot(cm, keys):
-    return pd.DataFrame(cm).groupby(keys).transform("sum").values
+    """Per row, its gene's (keys') column totals. Summed site by site in row order, as R's rowsum does in
+    site_usage_dexseq.R (pandas' compensated sums differ in the last bit, which moves fractional-count sites across
+    the site filter's thresholds)."""
+    codes, uniq = pd.factorize(np.asarray(keys))
+    acc = np.zeros((len(uniq), cm.shape[1]))
+    np.add.at(acc, codes, np.asarray(cm, float))
+    return acc[codes]
 
 
 def select_sites(M_all, sites_all, kind, labels, groups, a):
